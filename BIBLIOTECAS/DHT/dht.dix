@@ -1,0 +1,482 @@
+// ============================================================================
+// BIBLIOTECA OFICIAL DIX: SENSOR DE TEMPERATURA E UMIDADE DHT11 / DHT22
+// Arquivo : BIBLIOTECAS/DHT/dht.dix
+// Autor   : Anderson Roberto de Aguiar
+// Refs.   : DHT11 Datasheet (OSEPP/Aosong) & DHT22/AM2302 Datasheet (Aosong)
+// Alvo    : Raspberry Pi Pico W (AtomVM), ESP32, Raspberry Pi Linux e PC
+// ============================================================================
+//
+// Especificacoes Oficiais (Datasheets DHT11.PDF e DHT22.PDF):
+// - Alimentacao  : DHT11 (3.0..5.5V) | DHT22 (3.3..6.0V), pull-up ~5kOhm
+// - Estabilizacao: aguardar >= 1000 ms apos energizar o sensor
+// - Periodo min. : DHT11 >= 1 s (1050 ms seguro) | DHT22 > 2 s (2100 ms seguro)
+// - Start Signal : DHT11 LOW >= 18 ms (20 ms)    | DHT22 LOW >= 1 ms (2 ms)
+// - Frame 40 bits: [B0: RH int/hi, B1: RH dec/lo, B2: T int/hi, B3: T dec/lo, B4: Checksum]
+// - Checksum     : (B0 + B1 + B2 + B3) band 255 == B4
+// - Faixas       : DHT11 (0..50 C, 20..90 %RH) | DHT22 (-40..80 C, 0..100 %RH)
+// ============================================================================
+
+struct SensorDHT { pin, model, interval_ms, start_low_ms, timeout_us, sim_mode, valid, status }
+
+struct LeituraDHT {
+    status, ok, model, pin,
+    temp_c, temp_f, humidity,
+    heat_index_c, dew_point_c,
+    checksum, expected_checksum
+}
+
+// ----------------------------------------------------------------------------
+// 1. VALIDACAO E NORMALIZACAO DE CONFIGURACAO (DHT11 vs DHT22 / AM2302)
+// ----------------------------------------------------------------------------
+normalize_model(model_in) = {
+    m = to_str(model_in)
+    m == "DHT11" or m == "dht11" or m == "11" : "DHT11"
+    m == "DHT22" or m == "dht22" or m == "22" or m == "AM2302" or m == "am2302" : "DHT22"
+    _ : "INVALID"
+}
+
+// Suporta GPIO do Pico W (0..28), Raspberry Pi Linux (0..27) e ESP32 (0..39)
+is_valid_pin(pin) = {
+    pin >= 0 and pin <= 39 : true
+    _ : false
+}
+
+// Datasheets: DHT11 >= 1s (1050ms seguro) | DHT22 > 2s (2100ms seguro)
+min_interval_for(norm_model) = {
+    norm_model == "DHT11" : 1050
+    _ : 2100
+}
+
+// Datasheets: DHT11 LOW >= 18ms (20ms) | DHT22 LOW >= 1ms (2ms)
+start_low_ms_for(norm_model) = {
+    norm_model == "DHT11" : 20
+    _ : 2
+}
+
+// ----------------------------------------------------------------------------
+// 2. CONSTRUTORES SEGUROS (`init`, `new`, `init_sim`)
+// ----------------------------------------------------------------------------
+init(pin, model_in) = {
+    norm_model = normalize_model(model_in)
+    pin_ok     = is_valid_pin(pin)
+    interval   = min_interval_for(norm_model)
+    low_ms     = start_low_ms_for(norm_model)
+    timeout_us = 1000
+
+    not pin_ok : {
+        out("   [DHT ERROR ] Pino GPIO invalido ({pin}). Use GPIO 0..39.")
+        SensorDHT(pin, norm_model, interval, low_ms, timeout_us, false, false, "error_invalid_pin")
+    }
+    norm_model == "INVALID" : {
+        out("   [DHT ERROR ] Modelo invalido ({model_in}). Use 'DHT11' ou 'DHT22'.")
+        SensorDHT(pin, "INVALID", interval, low_ms, timeout_us, false, false, "error_invalid_model")
+    }
+    _ : {
+        // Estado idle do barramento Single-Bus e HIGH com pull-up (Datasheet pag. 5-6)
+        pin_mode(pin, "in", "pull_up")
+        pull_up(pin)
+        out("   [DHT INIT  ] Sensor {norm_model} pronto no GPIO {pin} (intervalo={interval}ms | start_low={low_ms}ms)")
+        SensorDHT(pin, norm_model, interval, low_ms, timeout_us, false, true, "ok")
+    }
+}
+
+new(pin, model_in) = init(pin, model_in)
+
+// Construtor de simulacao deterministica para testes no PC (sem hardware fisico)
+init_sim(pin, model_in) = {
+    norm_model = normalize_model(model_in)
+    pin_ok     = is_valid_pin(pin)
+    interval   = min_interval_for(norm_model)
+    low_ms     = start_low_ms_for(norm_model)
+    timeout_us = 1000
+
+    not pin_ok : {
+        out("   [DHT ERROR ] Pino GPIO invalido ({pin}). Use GPIO 0..39.")
+        SensorDHT(pin, norm_model, interval, low_ms, timeout_us, true, false, "error_invalid_pin")
+    }
+    norm_model == "INVALID" : {
+        out("   [DHT ERROR ] Modelo invalido ({model_in}). Use 'DHT11' ou 'DHT22'.")
+        SensorDHT(pin, "INVALID", interval, low_ms, timeout_us, true, false, "error_invalid_model")
+    }
+    _ : {
+        out("   [DHT SIM   ] Sensor {norm_model} simulado pronto no GPIO {pin} (intervalo={interval}ms)")
+        SensorDHT(pin, norm_model, interval, low_ms, timeout_us, true, true, "ok")
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 3. CHECKSUM, DECODIFICACAO OFICIAL (DHT11 / DHT22) E VALIDACAO DE FAIXA
+// ----------------------------------------------------------------------------
+calc_checksum(b0, b1, b2, b3) = (b0 + b1 + b2 + b3) band 255
+
+verify_checksum(b0, b1, b2, b3, chk) = {
+    esperado = calc_checksum(b0, b1, b2, b3)
+    esperado == (chk band 255) : true
+    _ : false
+}
+
+// Decodifica parte decimal do DHT11 (0..9 -> /10.0; 10..99 -> /100.0)
+decode_dht11_frac(dec_byte) = {
+    dec_byte < 10 : to_float(dec_byte) / 10.0
+    _ : to_float(dec_byte) / 100.0
+}
+
+// Decodifica Umidade (%RH) conforme o datasheet do modelo
+decode_humidity(norm_model, b0, b1) = {
+    norm_model == "DHT11" : to_float(b0 band 255) + decode_dht11_frac(b1 band 255)
+    _ : to_float(((b0 band 255) << 8) bor (b1 band 255)) / 10.0
+}
+
+// Bit de sinal (usado apenas no DHT22, bit 15 = 0x8000)
+sign_bit(val, mask) = {
+    (val band mask) != 0 : -1.0
+    _ : 1.0
+}
+
+// Decodifica Temperatura (C):
+// - DHT11 (Datasheet pag. 3-5): 0..50 C, b2 = parte inteira sem bit de sinal, b3 = decimal
+// - DHT22 (Datasheet pag. 2,5): -40..80 C, 16 bits onde bit 15 = sinal negativo
+decode_temp_c(norm_model, b2, b3) = {
+    norm_model == "DHT11" : {
+        to_float(b2 band 255) + decode_dht11_frac(b3 band 255)
+    }
+    _ : {
+        raw16 = ((b2 band 255) << 8) bor (b3 band 255)
+        sinal = sign_bit(raw16, 32768)
+        mag = to_float(raw16 band 32767) / 10.0
+        sinal * mag
+    }
+}
+
+// Valida se temperatura e umidade estao dentro da faixa fisica do datasheet
+is_in_range(norm_model, temp_c, hum) = {
+    hum < 0.0 or hum > 100.0 : false
+    norm_model == "DHT11" : {
+        temp_c >= 0.0 and temp_c <= 50.0 : true
+        _ : false
+    }
+    _ : {
+        temp_c >= -40.0 and temp_c <= 80.0 : true
+        _ : false
+    }
+}
+
+c_to_f(temp_c) = (temp_c * 1.8) + 32.0
+
+// Indice de Calor (Steadman / Rothfusz NOAA) em graus Celsius
+calc_heat_index_c(temp_c, hum) = {
+    temp_c < 26.7 or hum < 40.0 : {
+        // Abaixo de 26.7 C (80 F), formula simples de Steadman
+        tf = c_to_f(temp_c)
+        hi_f = 0.5 * (tf + 61.0 + ((tf - 68.0) * 1.2) + (hum * 0.094))
+        (hi_f - 32.0) / 1.8
+    }
+    _ : {
+        // Equacao completa de regressao de Rothfusz (NOAA) escalada para alta precisao
+        tf = c_to_f(temp_c)
+        r = hum
+        c1 = -42.379
+        c2 = 2.049 * tf
+        c3 = 10.1433 * r
+        c4 = 0.2248 * tf * r
+        c5 = (6.8378 * tf * tf) / 1000.0
+        c6 = (5.4817 * r * r) / 100.0
+        c7 = (1.2287 * tf * tf * r) / 1000.0
+        c8 = (8.5282 * tf * r * r) / 10000.0
+        c9 = (1.99 * tf * tf * r * r) / 1000000.0
+        hi_f = ((c1 + c2 + c3 + c7 + c8) - (c4 + c5 + c6 + c9))
+        hi_c = (hi_f - 32.0) / 1.8
+        hi_c
+    }
+}
+
+// Ponto de Orvalho (aproximacao de Lawrence, precisa e leve para MCU sem math:log)
+// Util para prevenir condensacao ("Avoid using the sensor under dew condition")
+calc_dew_point_c(temp_c, hum) = temp_c - ((100.0 - hum) / 5.0)
+
+// ----------------------------------------------------------------------------
+// 4. DECODIFICADOR DE FRAME DE 40 BITS COM RETORNOS EXPLICITOS DE ERRO
+// ----------------------------------------------------------------------------
+build_error_result(sensor, err_code, chk_lido, chk_esperado) = {
+    LeituraDHT(
+        err_code,
+        false,
+        sensor.model,
+        sensor.pin,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        chk_lido,
+        chk_esperado
+    )
+}
+
+read_raw(sensor, b0, b1, b2, b3, chk) = {
+    esperado = calc_checksum(b0, b1, b2, b3)
+
+    not sensor.valid : {
+        build_error_result(sensor, sensor.status, chk, esperado)
+    }
+    b0 == 0 and b1 == 0 and b2 == 0 and b3 == 0 and chk == 0 : {
+        build_error_result(sensor, "error_timeout", 0, 0)
+    }
+    not verify_checksum(b0, b1, b2, b3, chk) : {
+        build_error_result(sensor, "error_checksum", chk, esperado)
+    }
+    _ : {
+        hum = decode_humidity(sensor.model, b0, b1)
+        tc  = decode_temp_c(sensor.model, b2, b3)
+        not is_in_range(sensor.model, tc, hum) : {
+            build_error_result(sensor, "error_out_of_range", chk, esperado)
+        }
+        _ : {
+            tf = c_to_f(tc)
+            hi = calc_heat_index_c(tc, hum)
+            dp = calc_dew_point_c(tc, hum)
+            LeituraDHT(
+                "ok",
+                true,
+                sensor.model,
+                sensor.pin,
+                tc,
+                tf,
+                hum,
+                hi,
+                dp,
+                chk,
+                esperado
+            )
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 5. CAPTURA SINGLE-WIRE REAL (HANDSHAKE + 40 BITS VIA PULSE_IN) E SIMULACAO
+//    Datasheet: bit "0" = 26..28 us HIGH | bit "1" = 70 us HIGH (limiar ~48 us)
+// ----------------------------------------------------------------------------
+pulse_to_bit(dur_us) = {
+    dur_us > 48 : 1
+    _ : 0
+}
+
+read_byte_bits(pin, timeout_us, bits_restantes, acc) = {
+    bits_restantes <= 0 : acc
+    _ : {
+        dur_us = pulse_in(pin, 1, timeout_us)
+        bit_val = pulse_to_bit(dur_us)
+        novo_acc = (acc << 1) bor bit_val
+        read_byte_bits(pin, timeout_us, bits_restantes - 1, novo_acc)
+    }
+}
+
+capture_single_wire_fallback(sensor) = {
+    pin = sensor.pin
+    to_us = sensor.timeout_us
+
+    // Passo 1: MCU envia Start Signal (LOW >= 18ms DHT11 | >= 1ms DHT22)
+    pin_mode(pin, "out")
+    pin_write(pin, 0)
+    sleep(sensor.start_low_ms)
+    pin_write(pin, 1)
+
+    // Passo 2: Libera barramento (entrada com pull-up) e aguarda resposta 80us HIGH
+    pin_mode(pin, "in", "pull_up")
+    resp_us = pulse_in(pin, 1, to_us)
+    resp_us == 0 : {
+        build_error_result(sensor, "error_timeout", 0, 0)
+    }
+    _ : {
+        // Passo 3: Le os 5 bytes (40 bits, MSB primeiro)
+        b0 = read_byte_bits(pin, to_us, 8, 0)
+        b1 = read_byte_bits(pin, to_us, 8, 0)
+        b2 = read_byte_bits(pin, to_us, 8, 0)
+        b3 = read_byte_bits(pin, to_us, 8, 0)
+        b4 = read_byte_bits(pin, to_us, 8, 0)
+        read_raw(sensor, b0, b1, b2, b3, b4)
+    }
+}
+
+capture_single_wire(sensor) = {
+    // Camada nativa em C (NIF pico:dht_read/2 no firmware AtomVM-DIX): precisao de us real
+    bytes = dht_read_raw(sensor.pin, sensor.start_low_ms)
+    bytes.len() == 5 : {
+        read_raw(sensor, bytes[0], bytes[1], bytes[2], bytes[3], bytes[4])
+    }
+    _ : {
+        capture_single_wire_fallback(sensor)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 5B. LEITURA 100% INTEIRA (SEM FLOAT — IDEAL PARA RP2040 / ATOMVM CORTEX-M0+)
+//     Retorna mapa com: ok, status, temp_x10, umid_x10, temp_str, umid_str
+// ----------------------------------------------------------------------------
+dec_x10(dec_byte) = {
+    dec_byte < 10 : dec_byte
+    _             : dec_byte / 10
+}
+
+format_x10(val_x10) = {
+    val_x10 < 0 : {
+        pos = 0 - val_x10
+        p_int = pos / 10
+        p_dec = pos % 10
+        "-{p_int}.{p_dec}"
+    }
+    _ : {
+        p_int = val_x10 / 10
+        p_dec = val_x10 % 10
+        "{p_int}.{p_dec}"
+    }
+}
+
+decode_umid_x10(norm_model, b0, b1) = {
+    norm_model == "DHT11" : ((b0 band 255) * 10) + dec_x10(b1 band 255)
+    _                     : ((b0 band 255) << 8) bor (b1 band 255)
+}
+
+decode_temp_x10(norm_model, b2, b3) = {
+    norm_model == "DHT11" : ((b2 band 255) * 10) + dec_x10(b3 band 255)
+    _ : {
+        raw16 = ((b2 band 255) << 8) bor (b3 band 255)
+        mag = raw16 band 32767
+        (raw16 band 32768) != 0 : 0 - mag
+        _                       : mag
+    }
+}
+
+read_int_x10(sensor) = {
+    not sensor.valid : {
+        mapa("ok", false, "status", sensor.status, "temp_x10", 0, "umid_x10", 0, "temp_str", "0.0", "umid_str", "0.0")
+    }
+    _ : {
+        bytes = dht_read_raw(sensor.pin, sensor.start_low_ms)
+        bytes.len() != 5 : {
+            mapa("ok", false, "status", "error_no_nif", "temp_x10", 0, "umid_x10", 0, "temp_str", "0.0", "umid_str", "0.0")
+        }
+        _ : {
+            b0 = bytes[0]
+            b1 = bytes[1]
+            b2 = bytes[2]
+            b3 = bytes[3]
+            b4 = bytes[4]
+            b0 == 0 and b1 == 0 and b2 == 0 and b3 == 0 and b4 == 0 : {
+                mapa("ok", false, "status", "error_timeout", "temp_x10", 0, "umid_x10", 0, "temp_str", "0.0", "umid_str", "0.0")
+            }
+            not verify_checksum(b0, b1, b2, b3, b4) : {
+                mapa("ok", false, "status", "error_checksum", "temp_x10", 0, "umid_x10", 0, "temp_str", "0.0", "umid_str", "0.0")
+            }
+            _ : {
+                u10 = decode_umid_x10(sensor.model, b0, b1)
+                t10 = decode_temp_x10(sensor.model, b2, b3)
+                t_str = format_x10(t10)
+                u_str = format_x10(u10)
+                mapa("ok", true, "status", "ok", "temp_x10", t10, "umid_x10", u10, "temp_str", t_str, "umid_str", u_str)
+            }
+        }
+    }
+}
+
+read(sensor) = {
+    not sensor.valid : {
+        build_error_result(sensor, sensor.status, 0, 0)
+    }
+    sensor.sim_mode : {
+        sensor.model == "DHT11" : {
+            // Frame simulado DHT11: 55.0 %RH | 24.0 C | Checksum = (55+0+24+0) = 79
+            read_raw(sensor, 55, 0, 24, 0, 79)
+        }
+        _ : {
+            // Frame simulado DHT22: 62.5 %RH (0x0271) | 23.8 C (0x00EE) | Checksum = 97
+            read_raw(sensor, 2, 113, 0, 238, 97)
+        }
+    }
+    _ : {
+        capture_single_wire(sensor)
+    }
+}
+
+read_temperature(sensor) = {
+    r = read(sensor)
+    r.ok : r.temp_c
+    _ : 0.0
+}
+
+read_humidity(sensor) = {
+    r = read(sensor)
+    r.ok : r.humidity
+    _ : 0.0
+}
+
+// ----------------------------------------------------------------------------
+// 6. PROCESSO DEDICADO ASSINCRONO COM CACHE (ISOLAMENTO DE FALHAS BEAM)
+// ----------------------------------------------------------------------------
+select_valid_cache(leitura_atual, ultimo_valido) = {
+    leitura_atual.ok : leitura_atual
+    _ : ultimo_valido
+}
+
+worker_loop(sensor, ultimo_valido) = {
+    leitura_atual    = read(sensor)
+    cache_atualizado = select_valid_cache(leitura_atual, ultimo_valido)
+
+    req_pid = recv(sensor.interval_ms)
+    req_pid != "timeout" : {
+        send(req_pid, cache_atualizado)
+        worker_loop(sensor, cache_atualizado)
+    }
+    _ : {
+        worker_loop(sensor, cache_atualizado)
+    }
+}
+
+start_worker(sensor) = {
+    leitura_inicial = read(sensor)
+    pid = spawn(worker_loop, sensor, leitura_inicial)
+    modelo = sensor.model
+    gp = sensor.pin
+    out("   [DHT WORKER] Processo dedicado iniciado para {modelo} no GPIO {gp} (PID={pid})")
+    pid
+}
+
+read_cached(worker_pid) = {
+    send(worker_pid, self_pid())
+    resposta = recv(250)
+    resposta == "timeout" : {
+        LeituraDHT("error_worker_timeout", false, "UNKNOWN", -1, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0)
+    }
+    _ : resposta
+}
+
+// ----------------------------------------------------------------------------
+// 7. METODOS ORIENTADOS A OBJETO NAS STRUCTS `SensorDHT` E `LeituraDHT`
+// ----------------------------------------------------------------------------
+impl SensorDHT {
+    read() = read(self)
+    read_temperature() = read_temperature(self)
+    read_humidity() = read_humidity(self)
+    read_raw(b0, b1, b2, b3, chk) = read_raw(self, b0, b1, b2, b3, chk)
+    start_worker() = start_worker(self)
+    is_ok() = self.valid
+}
+
+impl LeituraDHT {
+    is_ok() = self.ok
+    get(campo) = {
+        c = to_str(campo)
+        c == "status" : self.status
+        c == "ok" : self.ok
+        c == "model" : self.model
+        c == "pin" : self.pin
+        c == "temp_c" : self.temp_c
+        c == "temp_f" : self.temp_f
+        c == "humidity" : self.humidity
+        c == "heat_index_c" : self.heat_index_c
+        c == "dew_point_c" : self.dew_point_c
+        c == "checksum" : self.checksum
+        c == "expected_checksum" : self.expected_checksum
+        _ : "indefinido"
+    }
+}

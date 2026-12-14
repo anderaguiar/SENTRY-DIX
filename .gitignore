@@ -1,0 +1,17 @@
+# Arquivos temporarios e estado local de simulacao
+.dix_flash_nvs.bin
+*.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
+
+# Manter binarios essenciais do compilador, firmware e build pronto do SENTRY
+!bin/*.beam
+!build/sentry_esp32.avm
+!build/sentry_esp32.beam
+!firmware_esp32/*.img
+!firmware_esp32/*.avm
+!extensao_vscode/*.vsix

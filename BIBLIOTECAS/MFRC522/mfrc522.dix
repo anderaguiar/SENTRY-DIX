@@ -1,0 +1,348 @@
+// ============================================================================
+// BIBLIOTECA OFICIAL DIX: LEITOR RFID 13.56 MHz MFRC522 (ISO14443A / SPI)
+// Arquivo : BIBLIOTECAS/MFRC522/mfrc522.dix
+// Autor   : Anderson Roberto de Aguiar
+// Ref.    : NXP MFRC522 Datasheet Rev. 3.9 (ISO/IEC 14443 Type A)
+// Alvo    : ESP32 (AtomVM-DIX SPI nativo), Pico W e Simulador Desktop
+// ============================================================================
+//
+// 100% aritmetica inteira (zero floats — seguro para AtomVM v0.6.6).
+// Suporta leitura de cartoes novos (REQA 0x26) e monitoramento continuo de
+// presenca estilo porta-cartao de hotel (WUPA 0x52 + HALT 0x50).
+// ============================================================================
+
+struct LeitorMFRC522 {
+    sck, mosi, miso, cs, rst,
+    version, ok
+}
+
+// ----------------------------------------------------------------------------
+// 1. CONSTANTES DE REGISTRADORES E COMANDOS MFRC522
+// ----------------------------------------------------------------------------
+REG_COMMAND()      = 1    // 0x01
+REG_COM_IRQ()      = 4    // 0x04
+REG_DIV_IRQ()      = 5    // 0x05
+REG_ERROR()        = 6    // 0x06
+REG_STATUS2()      = 8    // 0x08
+REG_FIFO_DATA()    = 9    // 0x09
+REG_FIFO_LEVEL()   = 10   // 0x0A
+REG_CONTROL()      = 12   // 0x0C
+REG_BIT_FRAMING()  = 13   // 0x0D
+REG_COLL()         = 14   // 0x0E
+REG_MODE()         = 17   // 0x11
+REG_TX_MODE()      = 18   // 0x12
+REG_RX_MODE()      = 19   // 0x13
+REG_TX_CONTROL()   = 20   // 0x14
+REG_TX_ASK()       = 21   // 0x15
+REG_CRC_RESULT_H() = 33   // 0x21
+REG_CRC_RESULT_L() = 34   // 0x22
+REG_MOD_WIDTH()    = 36   // 0x24
+REG_RF_CFG()       = 38   // 0x26
+REG_T_MODE()       = 42   // 0x2A
+REG_T_PRESCALER()  = 43   // 0x2B
+REG_T_RELOAD_H()   = 44   // 0x2C
+REG_T_RELOAD_L()   = 45   // 0x2D
+REG_VERSION()      = 55   // 0x37
+
+PCD_IDLE()       = 0      // 0x00
+PCD_CALC_CRC()   = 3      // 0x03
+PCD_TRANSCEIVE() = 12     // 0x0C
+PCD_SOFT_RESET() = 15     // 0x0F
+
+PICC_REQA()    = 38       // 0x26
+PICC_WUPA()    = 82       // 0x52
+PICC_SEL_CL1() = 147      // 0x93
+PICC_HLTA()    = 80       // 0x50
+
+// ----------------------------------------------------------------------------
+// 2. ACESSO SPI DE BAIXO NIVEL AOS REGISTRADORES MFRC522
+// ----------------------------------------------------------------------------
+// Escrita: bit 7 = 0, bits 6..1 = endereco, bit 0 = 0
+write_reg(cs, reg, val) = {
+    addr = (reg << 1) band 126
+    spi_transfer(cs, [addr, val band 255])
+    true
+}
+
+// Leitura: bit 7 = 1, bits 6..1 = endereco, bit 0 = 0
+read_reg(cs, reg) = {
+    addr = ((reg << 1) band 126) bor 128
+    rx = spi_transfer(cs, [addr, 0])
+    extrair_byte_rx(rx)
+}
+
+extrair_byte_rx(rx) = {
+    rx.len() >= 2 : rx[1] band 255
+    _ : 0
+}
+
+set_bit_mask(cs, reg, mask) = {
+    atual = read_reg(cs, reg)
+    write_reg(cs, reg, atual bor mask)
+}
+
+clear_bit_mask(cs, reg, mask) = {
+    atual = read_reg(cs, reg)
+    write_reg(cs, reg, atual band (255 bxor mask))
+}
+
+// Escreve lista de bytes no FIFO do MFRC522 (por indice)
+fifo_write_idx(cs, lista, idx, total) = {
+    idx >= total : true
+    _ : {
+        write_reg(cs, REG_FIFO_DATA(), lista[idx] band 255)
+        fifo_write_idx(cs, lista, idx + 1, total)
+    }
+}
+
+fifo_write_list(cs, lista) = fifo_write_idx(cs, lista, 0, lista.len())
+
+// Le N bytes do FIFO do MFRC522 em ordem
+fifo_read_n(cs, n, acc) = {
+    n <= 0 : acc
+    _ : {
+        b = read_reg(cs, REG_FIFO_DATA())
+        fifo_read_n(cs, n - 1, acc ++ [b])
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 3. INICIALIZACAO DO HARDWARE MFRC522
+// ----------------------------------------------------------------------------
+antenna_on(cs) = {
+    val = read_reg(cs, REG_TX_CONTROL())
+    (val band 3) != 3 : write_reg(cs, REG_TX_CONTROL(), val bor 3)
+    _ : true
+}
+
+reset_fisico(rst) = {
+    rst >= 0 : {
+        pin_mode(rst, "saida")
+        digital_write(rst, 0)
+        sleep(10)
+        digital_write(rst, 1)
+        sleep(50)
+        true
+    }
+    _ : true
+}
+
+config_regs(cs) = {
+    // Soft Reset
+    write_reg(cs, REG_COMMAND(), PCD_SOFT_RESET())
+    sleep(50)
+    // Garante 106 kbit/s e ModWidth padrao (Tabela 43, 45, 79 do datasheet)
+    write_reg(cs, REG_TX_MODE(), 0)        // 0x00
+    write_reg(cs, REG_RX_MODE(), 0)        // 0x00
+    write_reg(cs, REG_MOD_WIDTH(), 38)     // 0x26
+    // Timer interno: (169+1)*(1000+1)/6.78MHz ~ 25.1ms (Secao 13)
+    write_reg(cs, REG_T_MODE(), 128)       // 0x80 TAuto=1
+    write_reg(cs, REG_T_PRESCALER(), 169)  // 0xA9
+    write_reg(cs, REG_T_RELOAD_H(), 3)     // 0x03
+    write_reg(cs, REG_T_RELOAD_L(), 232)   // 0xE8
+    // 100% ASK, CRC preset 0x6363 (ISO14443A) e ganho RX 48dB (Tabela 84)
+    write_reg(cs, REG_TX_ASK(), 64)        // 0x40
+    write_reg(cs, REG_MODE(), 61)          // 0x3D
+    write_reg(cs, REG_RF_CFG(), 112)       // 0x70 RxGain=48dB
+    antenna_on(cs)
+    sleep(10)
+    true
+}
+
+init(sck, mosi, miso, cs, rst) = {
+    reset_fisico(rst)
+    spi_init(sck, mosi, miso, cs)
+    config_regs(cs)
+    ver = read_reg(cs, REG_VERSION())
+    chip_ok = (ver != 0) and (ver != 255)
+    LeitorMFRC522(sck, mosi, miso, cs, rst, ver, chip_ok)
+}
+
+version(leitor) = read_reg(leitor.cs, REG_VERSION())
+
+tx_control(leitor) = read_reg(leitor.cs, REG_TX_CONTROL())
+
+set_gain(leitor, gain_reg) = write_reg(leitor.cs, REG_RF_CFG(), gain_reg band 112)
+
+// Verifica se o chip MFRC522 esta vivo, com antena ligada e timer configurado
+is_healthy(leitor) = {
+    cs = leitor.cs
+    ver = read_reg(cs, REG_VERSION())
+    tx = read_reg(cs, REG_TX_CONTROL())
+    tm = read_reg(cs, REG_T_MODE())
+    (ver != 0) and (ver != 255) and ((tx band 3) == 3) and (tm == 128)
+}
+
+// Reinicializa registradores e pino RST sem reabrir barramento SPI
+reinit_regs(leitor) = {
+    cs = leitor.cs
+    reset_fisico(leitor.rst)
+    config_regs(cs)
+    ver = read_reg(cs, REG_VERSION())
+    chip_ok = (ver != 0) and (ver != 255)
+    LeitorMFRC522(leitor.sck, leitor.mosi, leitor.miso, cs, leitor.rst, ver, chip_ok)
+}
+
+// Recuperacao completa: tenta reset fisico + registradores; se falhar, reabre SPI
+recover(leitor) = {
+    novo = reinit_regs(leitor)
+    novo.ok == true : novo
+    _ : init(leitor.sck, leitor.mosi, leitor.miso, leitor.cs, leitor.rst)
+}
+
+// ----------------------------------------------------------------------------
+// 4. COMUNICACAO TRANSCEIVE E CALCULO DE CRC_A NO CHIP
+// ----------------------------------------------------------------------------
+esperar_irq(cs, tentativas) = {
+    tentativas <= 0 : 0
+    _ : {
+        irq = read_reg(cs, REG_COM_IRQ())
+        // RxIRq (0x20=32) ou IdleIRq (0x10=16) ou TimerIRq (0x01=1)
+        (irq band 49) != 0 : irq
+        _ : esperar_irq(cs, tentativas - 1)
+    }
+}
+
+ler_fifo_seguro(cs, qtd) = {
+    qtd <= 0 or qtd > 64 : []
+    _ : fifo_read_n(cs, qtd, [])
+}
+
+transceive(cs, send_bytes, tx_last_bits) = {
+    write_reg(cs, REG_COMMAND(), PCD_IDLE())
+    write_reg(cs, REG_COM_IRQ(), 127)          // Limpa todas as IRQs
+    write_reg(cs, REG_FIFO_LEVEL(), 128)       // FlushBuffer = 1
+    fifo_write_list(cs, send_bytes)
+    write_reg(cs, REG_BIT_FRAMING(), tx_last_bits band 7)
+    write_reg(cs, REG_COMMAND(), PCD_TRANSCEIVE())
+    set_bit_mask(cs, REG_BIT_FRAMING(), 128)   // StartSend = 1
+
+    irq = esperar_irq(cs, 40)
+    clear_bit_mask(cs, REG_BIT_FRAMING(), 128)
+
+    erro = read_reg(cs, REG_ERROR())
+    // Verifica timeout (TimerIRq=1) ou erros graves (BufferOvfl|ParityErr|ProtocolErr = 0x13 = 19)
+    ((irq band 48) == 0) or ((erro band 19) != 0) : {
+        write_reg(cs, REG_COMMAND(), PCD_IDLE())
+        []
+    }
+    _ : {
+        qtd = read_reg(cs, REG_FIFO_LEVEL())
+        dados = ler_fifo_seguro(cs, qtd)
+        write_reg(cs, REG_COMMAND(), PCD_IDLE())
+        dados
+    }
+}
+
+esperar_crc(cs, tentativas) = {
+    tentativas <= 0 : false
+    _ : {
+        div_irq = read_reg(cs, REG_DIV_IRQ())
+        (div_irq band 4) != 0 : true
+        _ : esperar_crc(cs, tentativas - 1)
+    }
+}
+
+calc_crc_a(cs, dados) = {
+    write_reg(cs, REG_COMMAND(), PCD_IDLE())
+    write_reg(cs, REG_DIV_IRQ(), 4)            // Limpa CRCIRq
+    write_reg(cs, REG_FIFO_LEVEL(), 128)       // FlushBuffer
+    fifo_write_list(cs, dados)
+    write_reg(cs, REG_COMMAND(), PCD_CALC_CRC())
+    ok = esperar_crc(cs, 30)
+    write_reg(cs, REG_COMMAND(), PCD_IDLE())
+    ok == true : [read_reg(cs, REG_CRC_RESULT_L()), read_reg(cs, REG_CRC_RESULT_H())]
+    _ : [0, 0]
+}
+
+// Coloca o cartao em estado HALT e limpa flag MFCrypto1On
+halt_card(leitor) = {
+    cs = leitor.cs
+    crc = calc_crc_a(cs, [PICC_HLTA(), 0])
+    transceive(cs, [PICC_HLTA(), 0, crc[0], crc[1]], 0)
+    clear_bit_mask(cs, REG_STATUS2(), 8)
+    true
+}
+
+// ----------------------------------------------------------------------------
+// 5. CONVERSAO DE UID PARA HEXADECIMAL MAIUSCULO (100% INTEIRO)
+// ----------------------------------------------------------------------------
+nibble_hex(n) = {
+    n == 0  : "0"
+    n == 1  : "1"
+    n == 2  : "2"
+    n == 3  : "3"
+    n == 4  : "4"
+    n == 5  : "5"
+    n == 6  : "6"
+    n == 7  : "7"
+    n == 8  : "8"
+    n == 9  : "9"
+    n == 10 : "A"
+    n == 11 : "B"
+    n == 12 : "C"
+    n == 13 : "D"
+    n == 14 : "E"
+    _       : "F"
+}
+
+byte_hex(b) = {
+    hi = nibble_hex((b >> 4) band 15)
+    lo = nibble_hex(b band 15)
+    "{hi}{lo}"
+}
+
+// Anti-colisao CL1 (0x93 0x20): retorna 4 bytes UID + 1 byte BCC
+anticoll_cl1(cs) = {
+    clear_bit_mask(cs, REG_COLL(), 128)
+    resp = transceive(cs, [PICC_SEL_CL1(), 32], 0)
+    validar_uid_cl1(resp)
+}
+
+validar_uid_cl1(resp) = {
+    resp.len() >= 5 : {
+        b0 = resp[0]
+        b1 = resp[1]
+        b2 = resp[2]
+        b3 = resp[3]
+        bcc = resp[4]
+        calc_bcc = ((b0 bxor b1) bxor b2) bxor b3
+        calc_bcc == bcc : {
+            h0 = byte_hex(b0)
+            h1 = byte_hex(b1)
+            h2 = byte_hex(b2)
+            h3 = byte_hex(b3)
+            "{h0}{h1}{h2}{h3}"
+        }
+        _ : ""
+    }
+    _ : ""
+}
+
+// ----------------------------------------------------------------------------
+// 6. API DE ALTO NIVEL: LEITURA DE NOVO CARTAO E PRESENCA CONTINUA
+// ----------------------------------------------------------------------------
+// Detecta cartao (WUPA 0x52 acorda cartoes em IDLE ou HALT), le UID e coloca em HALT
+read_uid(leitor) = {
+    cs = leitor.cs
+    atqa = transceive(cs, [PICC_WUPA()], 7)
+    atqa.len() >= 2 : {
+        uid = anticoll_cl1(cs)
+        halt_card(leitor)
+        uid
+    }
+    _ : ""
+}
+
+// Acorda cartao ja encaixado (WUPA 0x52), le UID e devolve para HALT
+// Ideal para o modo porta-cartao de hotel (checagem continua de presenca)
+check_present(leitor) = {
+    cs = leitor.cs
+    atqa = transceive(cs, [PICC_WUPA()], 7)
+    atqa.len() >= 2 : {
+        uid = anticoll_cl1(cs)
+        halt_card(leitor)
+        uid
+    }
+    _ : ""
+}

@@ -1,0 +1,11 @@
+# 1. Recompilar apos editar Wi-Fi / URL do servidor
+.\dix.bat -c -esp32 src\sentry_esp32.dix
+
+# 2. Gravar o firmware base AtomVM-DIX (apenas na primeira vez ou apos atualizacao)
+.\flash_esp32.bat COM3
+
+# 3. Gravar o aplicativo SENTRY na particao 0x210000
+.\flash_esp32.bat COM3 build\sentry_esp32.avm
+
+# 4. Acompanhar logs na Serial (115200 bps)
+python -m serial.tools.miniterm COM3 115200

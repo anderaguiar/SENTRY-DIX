@@ -1,0 +1,997 @@
+// ============================================================================
+// SENTRY — SISTEMA DE CONTROLE DE ACESSO IOT EM DIX v0.1.0 (ESP32)
+// Arquivo : DIX-LANG/src/sentry_esp32.dix
+// Hardware: ESP32 Dev Module + MFRC522 (SPI) + Rele + LEDs + Buzzer + BOOT
+// Ref.    : PLACA-DEVB/codigo_pronto.txt (Migracao completa para DIX)
+// ============================================================================
+//
+// Recursos implementados:
+// - Fail-Secure no boot (rele desligado, LEDs apagados, buzzer mudo)
+// - Leitura RFID MFRC522 via SPI nativo do AtomVM ESP32 (mfrc522.dix)
+// - Modo porta-cartao de hotel: monitoramento continuo de presenca (250 ms)
+//   com contagem regressiva configuravel (tempo_corte em segundos) e LED piscando
+// - Integracao REST API SENTRY com header X-Device-Api-Key:
+//     POST /api/v1/device/access-requests
+//     POST /api/v1/device/confirm-open
+//     POST /api/v1/device/session-end
+//     POST /api/v1/device/heartbeat (a cada 60 s)
+// - Modo Contingencia Offline (cartoes mestres locais quando servidor cai)
+// - Politica Fail-Secure quando Wi-Fi esta desconectado
+// - Persistencia NVS real no ESP32 (flash_read / flash_write)
+// - Processo paralelo &proc_botao_portal() monitorando GPIO 0 (segurar 3 s -> AP)
+// - Watchdog de Hardware (wdt_init(15000)) + protecao ?? em todas as chamadas
+// ============================================================================
+
+import "mfrc522"
+
+// ============================================================================
+// 1. CONFIGURACOES PADRAO (FALLBACK CASO NVS AINDA NAO TENHA SIDO GRAVADA)
+// ============================================================================
+WIFI_SSID_PADRAO  = "WI-FI-CLOUD"
+WIFI_SENHA_PADRAO = ""
+SERVER_URL_PADRAO = "http://10.111.9.37:3000"
+TEMPO_CORTE_PADRAO = 5
+
+DEVICE_ID        = "ESP-SALA-PREPARAÇÃO"
+DEVICE_LOCAL     = "L-SALA-03"
+DEVICE_API_KEY   = "sentry_esp_sala_prepara__o_bab47b60e93e858702d34b690644d531f4978dc2b18ab2e8"
+//DEVICE_API_KEY   = "sentry_esp_sala_prepara__o_ab14b168b14ebb697c12919433f832dab5e4eb07d9a27e28"
+FIRMWARE_VERSION = "1.0.0"
+AP_SSID_PREFIX   = "SENTRY-CONFIG"
+AP_SENHA         = "sentry1234"
+
+// ============================================================================
+// 2. PINOUT DE HARDWARE (PLACA-DEVB / ESP32 DEV MODULE)
+// ============================================================================
+PINO_RELE         = 33
+PINO_LED_OK       = 25
+PINO_LED_ERRO     = 32
+PINO_LED_REDE     = 23
+PINO_BUZZER       = 26
+PINO_BOTAO_PORTAL = 4
+
+PINO_RFID_SCK     = 14
+PINO_RFID_MISO    = 13
+PINO_RFID_MOSI    = 12
+PINO_RFID_SS      = 27
+PINO_RFID_RST     = 5
+PINO_IR_TX        = 18
+PINO_IR_RX        = 19
+PINO_DHT          = 22
+
+// Temporizacoes (ms)
+HEARTBEAT_INTERVALO_MS       = 60000
+INTERVALO_TELEMETRIA_MS      = 180000
+INTERVALO_COMANDO_REMOTO_MS  = 2500
+INTERVALO_COMANDO_BACKOFF_MS = 15000
+INTERVALO_RECONEXAO_WIFI_MS  = 30000
+DEBOUNCE_TOGGLE_MS           = 2500
+DEBOUNCE_NEGADO_MS           = 3000
+TEMPO_BOTAO_PORTAL_MS        = 300
+PISCA_CORTE_MS               = 400
+
+// ============================================================================
+// 3. ESTADO IMUTAVEL DA MAQUINA DE ESTADOS SENTRY
+// ============================================================================
+struct EstadoSentry {
+    energia_ligada,
+    cartao_inserido,
+    corte_pendente,
+    uid_ativo,
+    falhas_presenca,
+    inicio_corte_ms,
+    ultimo_pisca_ms,
+    led_pisca,
+    ultimo_uid_negado,
+    ultimo_negado_ms,
+    ultimo_hb_ms,
+    ultimo_check_ms,
+    seq_req,
+    falhas_api,
+    ultimo_wifi_ms
+}
+
+// ============================================================================
+// 4. ATUADORES E FEEDBACK SONORO / VISUAL (FAIL-SECURE)
+// ============================================================================
+beep(ms) = {
+    digital_write(PINO_BUZZER, 1)
+    sleep(ms)
+    digital_write(PINO_BUZZER, 0)
+    true
+}
+
+beep_aprovado() = {
+    beep(80)
+    sleep(60)
+    beep(80)
+}
+
+ligar_hardware(uid) = {
+    digital_write(PINO_LED_ERRO, 0)
+    digital_write(PINO_LED_OK, 1)
+    digital_write(PINO_RELE, 1)
+    beep_aprovado()
+    ir_ok = ir_send_saved(PINO_IR_TX, 38000, "ac_on") ?? false
+    out("[ATUADOR] Rele LIGADO (GPIO 33) | IR AC_ON={ir_ok} -> Cartao: {uid}")
+    true
+}
+
+desligar_hardware(motivo) = {
+    ir_ok = ir_send_saved(PINO_IR_TX, 38000, "ac_off") ?? false
+    digital_write(PINO_RELE, 0)
+    digital_write(PINO_LED_OK, 0)
+    beep(120)
+    out("[ATUADOR] Rele DESLIGADO (GPIO 33) | IR AC_OFF={ir_ok} -> Motivo: {motivo}")
+    true
+}
+
+sinalizar_cadastro(uid, estava_ligada) = {
+    digital_write(PINO_LED_OK, 1)
+    digital_write(PINO_BUZZER, 1)
+    sleep(60)
+    digital_write(PINO_LED_OK, 0)
+    digital_write(PINO_BUZZER, 0)
+    sleep(60)
+    digital_write(PINO_LED_OK, 1)
+    digital_write(PINO_BUZZER, 1)
+    sleep(60)
+    digital_write(PINO_LED_OK, estava_ligada)
+    digital_write(PINO_BUZZER, 0)
+    out("[CADASTRO] UID {uid} capturado para o painel web (rele mantido).")
+    true
+}
+
+sinalizar_negado() = {
+    digital_write(PINO_RELE, 0)
+    digital_write(PINO_LED_OK, 0)
+    digital_write(PINO_LED_ERRO, 1)
+    beep(600)
+    sleep(600)
+    digital_write(PINO_LED_ERRO, 0)
+    out("[ATUADOR] Acesso NEGADO. Rele mantido DESLIGADO.")
+    true
+}
+
+sinalizar_negado_mantendo_ligado(uid) = {
+    digital_write(PINO_LED_ERRO, 1)
+    beep(300)
+    sleep(200)
+    digital_write(PINO_LED_ERRO, 0)
+    out("[ATUADOR] Cartao {uid} nao autorizado para desligar. Sala mantida LIGADA.")
+    true
+}
+
+// Processo paralelo independente para o LED de status de rede/API (GPIO 23 / D23)
+// Pisca a cada 500ms quando sem servidor ou varrendo IP; desliga quando conectado.
+loop_led_rede(piscando, nivel) = {
+    msg = recv(500)
+    msg == "desligar" : {
+        digital_write(PINO_LED_REDE, 0)
+        loop_led_rede(0, 0)
+    }
+    msg == "piscar" : {
+        digital_write(PINO_LED_REDE, 1)
+        loop_led_rede(1, 1)
+    }
+    _ : {
+        piscando == 1 : {
+            novo = 1 - nivel
+            digital_write(PINO_LED_REDE, novo)
+            loop_led_rede(1, novo)
+        }
+        _ : loop_led_rede(0, 0)
+    }
+}
+
+proc_led_rede(piscando_inicial) = {
+    register("led_rede", self_pid())
+    digital_write(PINO_LED_REDE, piscando_inicial)
+    loop_led_rede(piscando_inicial, piscando_inicial)
+}
+
+sincronizar_led_rede(est, led_atual) = {
+    desejado = (wifi_status() != "CONECTADO") or (est.falhas_api > 0)
+    desejado == true and led_atual == 0 : {
+        send("led_rede", "piscar")
+        1
+    }
+    desejado == false and led_atual == 1 : {
+        send("led_rede", "desligar")
+        0
+    }
+    _ : led_atual
+}
+
+// ============================================================================
+// 5. BOTAO / JUMPER D4 (GPIO 4 <-> GND) -> HABILITA WI-FI SENTRY-CONFIG
+// ============================================================================
+checar_botao_portal(est, agora) = {
+    btn = digital_read(PINO_BOTAO_PORTAL)
+    btn == 0 : {
+        // Ja ativou o portal neste fechamento de contato? Nao repete.
+        est.corte_pendente == 1 : est
+        // Primeiro instante em que fechou contato com GND
+        est.inicio_corte_ms == 0 : {
+            out("[BOTAO D4] Contato com GND detectado...")
+            EstadoSentry(
+                est.energia_ligada, est.cartao_inserido, 0,
+                est.uid_ativo, est.falhas_presenca, agora,
+                est.ultimo_pisca_ms, est.led_pisca, est.ultimo_uid_negado,
+                est.ultimo_negado_ms, est.ultimo_hb_ms, est.ultimo_check_ms,
+                est.seq_req, est.falhas_api, est.ultimo_wifi_ms
+            )
+        }
+        // Passou o debounce (300ms) -> sobe Wi-Fi SENTRY-CONFIG no processo principal!
+        (agora - est.inicio_corte_ms) >= TEMPO_BOTAO_PORTAL_MS : {
+            beep(150)
+            ap_nome = "{AP_SSID_PREFIX}"
+            ip_ap = wifi_ap(ap_nome, AP_SENHA) ?? "192.168.4.1"
+            portal_web_start(80, "SENTRY - {get_device_id()}")
+            out("[PORTAL AP] D4 fechado com GND! Wi-Fi '{ap_nome}' ativo (senha: {AP_SENHA}) -> http://{ip_ap}")
+            EstadoSentry(
+                est.energia_ligada, est.cartao_inserido, 1,
+                est.uid_ativo, est.falhas_presenca, est.inicio_corte_ms,
+                est.ultimo_pisca_ms, est.led_pisca, est.ultimo_uid_negado,
+                est.ultimo_negado_ms, est.ultimo_hb_ms, est.ultimo_check_ms,
+                est.seq_req, est.falhas_api, est.ultimo_wifi_ms
+            )
+        }
+        _ : est
+    }
+    _ : {
+        est.inicio_corte_ms != 0 : {
+            EstadoSentry(
+                est.energia_ligada, est.cartao_inserido, est.corte_pendente,
+                est.uid_ativo, est.falhas_presenca, 0,
+                est.ultimo_pisca_ms, est.led_pisca, est.ultimo_uid_negado,
+                est.ultimo_negado_ms, est.ultimo_hb_ms, est.ultimo_check_ms,
+                est.seq_req, est.falhas_api, est.ultimo_wifi_ms
+            )
+        }
+        _ : est
+    }
+}
+
+// ============================================================================
+// 6. COMUNICACAO REST API SENTRY (USA DEVICE_ID / API_KEY SALVOS NA NVS)
+// ============================================================================
+get_device_id()    = flash_read("device_id", DEVICE_ID)
+get_device_local() = flash_read("device_local", DEVICE_LOCAL)
+get_api_key()      = flash_read("api_key", DEVICE_API_KEY)
+
+headers_sentry() = mapa("X-Device-Api-Key", get_api_key())
+
+enviar_heartbeat(server_url) = {
+    wifi_status() != "CONECTADO" : false
+    _ : {
+        url = "{server_url}/api/v1/device/heartbeat"
+        corpo = mapa("device_id", get_device_id(), "firmware_version", FIRMWARE_VERSION)
+        resp = http_post(url, corpo, headers_sentry()) ?? ""
+        st = json_int(resp, "status", 0)
+        out("[HEARTBEAT] Pulso enviado -> status={st}")
+        hw_gc()
+        st == 200
+    }
+}
+
+validar_frame_dht11(bytes) = {
+    bytes.len() != 5 : false
+    _ : {
+        b0 = bytes[0]
+        b1 = bytes[1]
+        b2 = bytes[2]
+        b3 = bytes[3]
+        b4 = bytes[4]
+        chk = ((b0 + b1) + (b2 + b3)) band 255
+        (b0 == 0 and b1 == 0 and b2 == 0 and b3 == 0 and b4 == 0) : false
+        chk == (b4 band 255) : true
+        _ : false
+    }
+}
+
+enviar_telemetria_dht(server_url) = {
+    // 30ms garante >= 20ms reais no FreeRTOS (tick de 10ms) acima dos 18ms minimos do DHT11
+    bytes = dht_read_raw(PINO_DHT, 30) ?? []
+    validar_frame_dht11(bytes) == false : {
+        out("[DHT11] Falha na leitura no GPIO 22 (D22).")
+        false
+    }
+    _ : {
+        b0 = bytes[0]
+        b2 = bytes[2]
+        out("[DHT11] Temperatura={b2} C | Umidade={b0} %")
+        wifi_status() != "CONECTADO" : false
+        _ : {
+            dev_id = get_device_id()
+            url = "{server_url}/api/v1/device/telemetry"
+            corpo = mapa("device_id", dev_id, "temperature", b2, "humidity", b0)
+            resp = http_post(url, corpo, headers_sentry()) ?? ""
+            st = json_int(resp, "status", 0)
+            out("[TELEMETRIA] POST /api/v1/device/telemetry -> status={st}")
+            hw_gc()
+            st == 200 or st == 201
+        }
+    }
+}
+
+atualizar_telemetria(server_url, agora, ultimo_dht_ms) = {
+    (agora - ultimo_dht_ms) >= INTERVALO_TELEMETRIA_MS : {
+        enviar_telemetria_dht(server_url)
+        agora
+    }
+    _ : ultimo_dht_ms
+}
+
+enviar_confirm_open(server_url, req_id) = {
+    wifi_status() != "CONECTADO" : false
+    _ : {
+        url = "{server_url}/api/v1/device/confirm-open"
+        corpo = mapa("device_id", get_device_id(), "request_id", req_id)
+        resp = http_post(url, corpo, headers_sentry()) ?? ""
+        st = json_int(resp, "status", 0)
+        out("[CONFIRM-OPEN] Confirmacao fisica -> status={st}")
+        hw_gc()
+        st == 200
+    }
+}
+
+enviar_fim_sessao(server_url, motivo) = {
+    wifi_status() != "CONECTADO" : false
+    _ : {
+        url = "{server_url}/api/v1/device/session-end"
+        corpo = mapa("device_id", get_device_id(), "reason", motivo)
+        resp = http_post(url, corpo, headers_sentry()) ?? ""
+        st = json_int(resp, "status", 0)
+        out("[SESSAO] Fim de sessao ({motivo}) -> status={st}")
+        hw_gc()
+        st == 200
+    }
+}
+
+confirmar_comando_remoto(server_url, cmd_id, power_state, note) = {
+    wifi_status() != "CONECTADO" : false
+    _ : {
+        url = "{server_url}/api/v1/device/commands/ack"
+        corpo = mapa(
+            "device_id", get_device_id(),
+            "command_id", cmd_id,
+            "power_state", power_state,
+            "note", note
+        )
+        resp = http_post(url, corpo, headers_sentry()) ?? ""
+        st = json_int(resp, "status", 200)
+        out("[REMOTO] ACK enviado ({cmd_id} -> {power_state}, status={st})")
+        hw_gc()
+        true
+    }
+}
+
+intervalo_poll_remoto(falhas_api) = {
+    falhas_api > 0 : INTERVALO_COMANDO_BACKOFF_MS
+    _ : INTERVALO_COMANDO_REMOTO_MS
+}
+
+// Reconecta Wi-Fi a cada 60s se desconectado (a menos que D4 tenha forcado modo AP)
+atualizar_wifi(est, cfg_ssid, cfg_pass, agora) = {
+    wifi_status() == "CONECTADO" or est.corte_pendente == 1 or cfg_ssid == "" or cfg_ssid == "SUA_REDE_WIFI" or (agora - est.ultimo_wifi_ms) < 60000 : est
+    _ : {
+        out("[WIFI] Desconectado. Tentando reconectar em '{cfg_ssid}'...")
+        ip_rec = wifi_connect(cfg_ssid, cfg_pass) ?? "0.0.0.0"
+        hw_gc()
+        wifi_status() == "CONECTADO" : {
+            portal_web_start(80, "SENTRY - {get_device_id()}")
+            out("[WIFI] Reconectado com sucesso! IP={ip_rec}")
+            EstadoSentry(
+                est.energia_ligada, est.cartao_inserido, est.corte_pendente,
+                est.uid_ativo, est.falhas_presenca, est.inicio_corte_ms,
+                est.ultimo_pisca_ms, est.led_pisca, est.ultimo_uid_negado,
+                est.ultimo_negado_ms, est.ultimo_hb_ms, est.ultimo_check_ms,
+                est.seq_req, 0, agora
+            )
+        }
+        _ : {
+            out("[WIFI] Sem Wi-Fi. Nova tentativa em 60s (contingencia offline ativa).")
+            EstadoSentry(
+                est.energia_ligada, est.cartao_inserido, est.corte_pendente,
+                est.uid_ativo, est.falhas_presenca, est.inicio_corte_ms,
+                est.ultimo_pisca_ms, est.led_pisca, est.ultimo_uid_negado,
+                est.ultimo_negado_ms, est.ultimo_hb_ms, est.ultimo_check_ms,
+                est.seq_req, est.falhas_api, agora
+            )
+        }
+    }
+}
+
+atualizar_comandos_remotos(est, server_url, agora) = {
+    wifi_status() != "CONECTADO" or (agora - est.ultimo_pisca_ms) < intervalo_poll_remoto(est.falhas_api) : est
+    _ : {
+        dev_id = get_device_id()
+        url = "{server_url}/api/v1/device/commands?device_id={dev_id}"
+        resp = http_get(url, headers_sentry()) ?? ""
+        hw_gc()
+        erro_poll = json_str(resp, "erro", "")
+        st_poll = json_int(resp, "status", 0)
+
+        resp == "" or erro_poll != "" or st_poll >= 500 : {
+            out("[REMOTO] API indisponivel (status={st_poll}, erro={erro_poll}). Backoff de 15s.")
+            EstadoSentry(
+                est.energia_ligada, est.cartao_inserido, est.corte_pendente,
+                est.uid_ativo, est.falhas_presenca, est.inicio_corte_ms,
+                agora, est.led_pisca, est.ultimo_uid_negado, est.ultimo_negado_ms,
+                est.ultimo_hb_ms, est.ultimo_check_ms, est.seq_req,
+                est.falhas_api + 1, est.ultimo_wifi_ms
+            )
+        }
+
+        _ : {
+            acao = json_str(resp, "action", "")
+            cmd_id = json_str(resp, "id", "")
+
+            acao == "POWER_ON" or acao == "power_on" : {
+                out("[REMOTO] Comando POWER_ON recebido da plataforma!")
+                ligar_hardware("REMOTO")
+                confirmar_comando_remoto(server_url, cmd_id, "ON", "Ligado remotamente pela plataforma")
+                EstadoSentry(
+                    1, 0, est.corte_pendente, "REMOTO", 0,
+                    0, agora, 0, est.ultimo_uid_negado, est.ultimo_negado_ms,
+                    est.ultimo_hb_ms, agora, est.seq_req + 1,
+                    0, est.ultimo_wifi_ms
+                )
+            }
+
+            acao == "POWER_OFF" or acao == "power_off" : {
+                out("[REMOTO] Comando POWER_OFF recebido da plataforma!")
+                desligar_hardware("comando remoto da plataforma")
+                confirmar_comando_remoto(server_url, cmd_id, "OFF", "Desligado remotamente pela plataforma")
+                EstadoSentry(
+                    0, 0, est.corte_pendente, "", 0,
+                    0, agora, 0, est.ultimo_uid_negado, est.ultimo_negado_ms,
+                    est.ultimo_hb_ms, agora, est.seq_req + 1,
+                    0, est.ultimo_wifi_ms
+                )
+            }
+
+            _ : {
+                EstadoSentry(
+                    est.energia_ligada, est.cartao_inserido, est.corte_pendente,
+                    est.uid_ativo, est.falhas_presenca, est.inicio_corte_ms,
+                    agora, est.led_pisca, est.ultimo_uid_negado, est.ultimo_negado_ms,
+                    est.ultimo_hb_ms, est.ultimo_check_ms, est.seq_req,
+                    0, est.ultimo_wifi_ms
+                )
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 7. CONTINGENCIA OFFLINE (CARTOES MESTRES + CACHE DE TAGS NA FLASH NVS)
+// ============================================================================
+eh_cartao_mestre(uid) = {
+    uid == "00A1B2C3D4" or uid == "11E2F3A4B5" : true
+    _ : false
+}
+
+tag_esta_na_flash(uid) = {
+    cache = flash_read("tags_cache", "")
+    cache == "" : false
+    _ : cache.contains(",{uid},")
+}
+
+salvar_tag_na_flash(uid) = {
+    cache = flash_read("tags_cache", "")
+    cache.contains(",{uid},") == true : true
+    cache == "" : {
+        flash_write("tags_cache", ",{uid},")
+        out("[FLASH] Tag {uid} salva no cache offline.")
+        true
+    }
+    _ : {
+        flash_write("tags_cache", "{cache}{uid},")
+        out("[FLASH] Tag {uid} adicionada ao cache offline.")
+        true
+    }
+}
+
+remover_tag_da_flash(uid) = {
+    cache = flash_read("tags_cache", "")
+    cache.contains(",{uid},") == false : false
+    _ : {
+        novo = cache.replace(",{uid},", ",")
+        novo == "," : {
+            flash_write("tags_cache", "")
+            out("[FLASH] Tag {uid} reprovada online -> removida do cache offline (cache vazio).")
+            true
+        }
+        _ : {
+            flash_write("tags_cache", novo)
+            out("[FLASH] Tag {uid} reprovada online -> removida do cache offline.")
+            true
+        }
+    }
+}
+
+eh_cartao_autorizado_offline(uid) = {
+    eh_cartao_mestre(uid) == true or tag_esta_na_flash(uid) == true : true
+    _ : false
+}
+
+aplicar_contingencia(est, uid, agora) = {
+    eh_cartao_autorizado_offline(uid) == true : {
+        out("[CONTINGENCIA] Cartao autorizado offline (mestre/flash): {uid}")
+        ligar_hardware(uid)
+        EstadoSentry(
+            1, 1, est.corte_pendente, uid, 0,
+            0, est.ultimo_pisca_ms, 0, "", est.ultimo_negado_ms,
+            est.ultimo_hb_ms, agora, est.seq_req + 1,
+            est.falhas_api, est.ultimo_wifi_ms
+        )
+    }
+    _ : {
+        out("[CONTINGENCIA] Cartao nao autorizado no cache local: {uid}")
+        sinalizar_negado()
+        EstadoSentry(
+            0, 0, est.corte_pendente, "", 0,
+            0, est.ultimo_pisca_ms, 0, uid, agora,
+            est.ultimo_hb_ms, est.ultimo_check_ms, est.seq_req + 1,
+            est.falhas_api, est.ultimo_wifi_ms
+        )
+    }
+}
+
+// ============================================================================
+// 8. PROCESSAMENTO DE ACESSO RFID (ONLINE + FALLBACK CONTINGENCIA)
+// ============================================================================
+processar_acesso(est, server_url, uid, agora) = {
+    out("------------------------------------------------------------")
+    out("[RFID] Cartao detectado! UID={uid}")
+
+    // Sem Wi-Fi -> Entra em Contingencia (valida cartao mestre sem alterar modo Wi-Fi)
+    wifi_status() != "CONECTADO" : {
+        out("[CONTINGENCIA] Sem Wi-Fi. Validando cartao no cache local...")
+        aplicar_contingencia(est, uid, agora)
+    }
+
+    _ : {
+        dev_id = get_device_id()
+        req_id = "{dev_id}-{agora}-{est.seq_req}"
+        url = "{server_url}/api/v1/device/access-requests"
+        corpo = mapa("device_id", dev_id, "rfid_uid", uid, "request_id", req_id)
+        resp = http_post(url, corpo, headers_sentry()) ?? ""
+        hw_gc()
+
+        erro_http = json_str(resp, "erro", "")
+        st_http = json_int(resp, "status", 0)
+        decisao = json_str(resp, "decision", "")
+        motivo_cod = json_str(resp, "reason_code", "")
+
+        out("[HTTP] status={st_http} | decision={decisao} | reason={motivo_cod}")
+
+        // Falha real de rede / servidor fora (nao entra em contingencia para 4xx da API)
+        eh_falha_rede = resp == "" or erro_http == "sem_conexao" or erro_http == "resposta_vazia" or st_http == 0 or st_http >= 500
+        eh_falha_rede and decisao == "" and motivo_cod == "" : {
+            aplicar_contingencia(est, uid, agora)
+        }
+
+        // Captura de cadastro no painel web
+        motivo_cod == "ENROLLMENT_SCAN_CAPTURED" : {
+            sinalizar_cadastro(uid, est.energia_ligada)
+            EstadoSentry(
+                est.energia_ligada, est.cartao_inserido, est.corte_pendente,
+                est.uid_ativo, est.falhas_presenca, est.inicio_corte_ms,
+                est.ultimo_pisca_ms, est.led_pisca, uid, agora,
+                est.ultimo_hb_ms, est.ultimo_check_ms, est.seq_req + 1,
+                0, est.ultimo_wifi_ms
+            )
+        }
+
+        // Acesso APROVADO -> salva tag na Flash se ainda nao existir
+        decisao == "APPROVED" : {
+            out("[DECISAO] ACESSO AUTORIZADO ({motivo_cod})!")
+            salvar_tag_na_flash(uid)
+            ligar_hardware(uid)
+            enviar_confirm_open(server_url, req_id)
+            EstadoSentry(
+                1, 1, est.corte_pendente, uid, 0,
+                0, est.ultimo_pisca_ms, 0, "", est.ultimo_negado_ms,
+                est.ultimo_hb_ms, agora, est.seq_req + 1,
+                0, est.ultimo_wifi_ms
+            )
+        }
+
+        // Acesso NEGADO online -> remove tag da Flash caso exista
+        _ : {
+            out("[DECISAO] ACESSO NEGADO (status={st_http}, reason={motivo_cod}).")
+            remover_tag_da_flash(uid)
+            est.energia_ligada == 1 : {
+                desligar_hardware("acesso negado")
+                enviar_fim_sessao(server_url, "acesso negado")
+                sinalizar_negado()
+                EstadoSentry(
+                    0, 0, est.corte_pendente, "", 0,
+                    0, est.ultimo_pisca_ms, 0, uid, agora,
+                    est.ultimo_hb_ms, est.ultimo_check_ms, est.seq_req + 1,
+                    0, est.ultimo_wifi_ms
+                )
+            }
+            _ : {
+                sinalizar_negado()
+                EstadoSentry(
+                    0, 0, est.corte_pendente, "", 0,
+                    0, est.ultimo_pisca_ms, 0, uid, agora,
+                    est.ultimo_hb_ms, est.ultimo_check_ms, est.seq_req + 1,
+                    0, est.ultimo_wifi_ms
+                )
+            }
+        }
+    }
+}
+
+processar_desligamento_cartao(est, server_url, uid, agora) = {
+    // Mesmo cartao que abriu a sessao, cartao mestre ou autorizado na Flash (se offline) -> desliga
+    uid == est.uid_ativo or eh_cartao_mestre(uid) == true : {
+        out("------------------------------------------------------------")
+        out("[RFID TOGGLE] Cartao autorizado ({uid}) -> DESLIGANDO...")
+        desligar_hardware("desligado pelo cartao")
+        enviar_fim_sessao(server_url, "desligado pelo cartao")
+        EstadoSentry(
+            0, 1, est.corte_pendente, "", 0,
+            0, est.ultimo_pisca_ms, 0, est.ultimo_uid_negado, est.ultimo_negado_ms,
+            est.ultimo_hb_ms, agora, est.seq_req + 1,
+            est.falhas_api, est.ultimo_wifi_ms
+        )
+    }
+
+    // Outro cartao sem Wi-Fi -> permite desligar se estiver no cache da Flash
+    wifi_status() != "CONECTADO" : {
+        tag_esta_na_flash(uid) == true : {
+            out("------------------------------------------------------------")
+            out("[RFID TOGGLE] Cartao no cache da Flash ({uid}) -> DESLIGANDO offline...")
+            desligar_hardware("desligado pelo cartao offline")
+            EstadoSentry(
+                0, 1, est.corte_pendente, "", 0,
+                0, est.ultimo_pisca_ms, 0, est.ultimo_uid_negado, est.ultimo_negado_ms,
+                est.ultimo_hb_ms, agora, est.seq_req + 1,
+                est.falhas_api, est.ultimo_wifi_ms
+            )
+        }
+        _ : {
+            sinalizar_negado_mantendo_ligado(uid)
+            EstadoSentry(
+                1, 1, est.corte_pendente, est.uid_ativo, 0,
+                0, est.ultimo_pisca_ms, 0, uid, agora,
+                est.ultimo_hb_ms, est.ultimo_check_ms, est.seq_req + 1,
+                est.falhas_api, est.ultimo_wifi_ms
+            )
+        }
+    }
+
+    // Outro cartao com Wi-Fi -> valida permissao na API (ou captura cadastro)
+    _ : {
+        dev_id = get_device_id()
+        req_id = "{dev_id}-{agora}-{est.seq_req}"
+        url = "{server_url}/api/v1/device/access-requests"
+        corpo = mapa("device_id", dev_id, "rfid_uid", uid, "request_id", req_id)
+        resp = http_post(url, corpo, headers_sentry()) ?? ""
+        hw_gc()
+
+        erro_http = json_str(resp, "erro", "")
+        st_http = json_int(resp, "status", 0)
+        decisao = json_str(resp, "decision", "")
+        motivo_cod = json_str(resp, "reason_code", "")
+        eh_falha_rede = resp == "" or erro_http == "sem_conexao" or erro_http == "resposta_vazia" or st_http == 0 or st_http >= 500
+
+        eh_falha_rede and decisao == "" and motivo_cod == "" : {
+            tag_esta_na_flash(uid) == true : {
+                out("------------------------------------------------------------")
+                out("[RFID TOGGLE] Servidor offline; cartao no cache da Flash ({uid}) -> DESLIGANDO...")
+                desligar_hardware("desligado pelo cartao offline")
+                EstadoSentry(
+                    0, 1, est.corte_pendente, "", 0,
+                    0, est.ultimo_pisca_ms, 0, est.ultimo_uid_negado, est.ultimo_negado_ms,
+                    est.ultimo_hb_ms, agora, est.seq_req + 1,
+                    est.falhas_api, est.ultimo_wifi_ms
+                )
+            }
+            _ : {
+                sinalizar_negado_mantendo_ligado(uid)
+                EstadoSentry(
+                    1, 1, est.corte_pendente, est.uid_ativo, 0,
+                    0, est.ultimo_pisca_ms, 0, uid, agora,
+                    est.ultimo_hb_ms, est.ultimo_check_ms, est.seq_req + 1,
+                    est.falhas_api, est.ultimo_wifi_ms
+                )
+            }
+        }
+
+        motivo_cod == "ENROLLMENT_SCAN_CAPTURED" : {
+            sinalizar_cadastro(uid, 1)
+            EstadoSentry(
+                1, 1, est.corte_pendente, est.uid_ativo, 0,
+                0, est.ultimo_pisca_ms, 0, uid, agora,
+                est.ultimo_hb_ms, est.ultimo_check_ms, est.seq_req + 1,
+                0, est.ultimo_wifi_ms
+            )
+        }
+
+        decisao == "APPROVED" : {
+            out("------------------------------------------------------------")
+            out("[RFID TOGGLE] Cartao autorizado pela API ({uid}) -> DESLIGANDO...")
+            salvar_tag_na_flash(uid)
+            desligar_hardware("desligado pelo cartao")
+            enviar_fim_sessao(server_url, "desligado pelo cartao")
+            EstadoSentry(
+                0, 1, est.corte_pendente, "", 0,
+                0, est.ultimo_pisca_ms, 0, est.ultimo_uid_negado, est.ultimo_negado_ms,
+                est.ultimo_hb_ms, agora, est.seq_req + 1,
+                0, est.ultimo_wifi_ms
+            )
+        }
+
+        _ : {
+            remover_tag_da_flash(uid)
+            sinalizar_negado_mantendo_ligado(uid)
+            EstadoSentry(
+                1, 1, est.corte_pendente, est.uid_ativo, 0,
+                0, est.ultimo_pisca_ms, 0, uid, agora,
+                est.ultimo_hb_ms, est.ultimo_check_ms, est.seq_req + 1,
+                est.falhas_api, est.ultimo_wifi_ms
+            )
+        }
+    }
+}
+
+// ============================================================================
+// 9. LEITURA RFID MODO TOGGLE (1o TOQUE LIGA E MANTEM | 2o TOQUE DESLIGA)
+// ============================================================================
+atualizar_heartbeat(leitor, est, server_url, agora) = {
+    (agora - est.ultimo_hb_ms) >= HEARTBEAT_INTERVALO_MS : {
+        enviar_heartbeat(server_url)
+        v_rfid = mfrc522.version(leitor) ?? 0
+        tx_rfid = mfrc522.tx_control(leitor) ?? 0
+        out("[SAUDE] RFID ver={v_rfid} | tx={tx_rfid} | energia={est.energia_ligada} | cartao={est.cartao_inserido}")
+        EstadoSentry(
+            est.energia_ligada, est.cartao_inserido, est.corte_pendente,
+            est.uid_ativo, est.falhas_presenca, est.inicio_corte_ms,
+            est.ultimo_pisca_ms, est.led_pisca, est.ultimo_uid_negado,
+            est.ultimo_negado_ms, agora, est.ultimo_check_ms,
+            est.seq_req, est.falhas_api, est.ultimo_wifi_ms
+        )
+    }
+    _ : est
+}
+
+verificar_saude_rfid(leitor, est, tick_rfid, checks_rfid) = {
+    tick_rfid < 300 : leitor
+    _ : {
+        saudavel = mfrc522.is_healthy(leitor) ?? false
+        saudavel == false : {
+            out("[RFID] MFRC522 travado ou antena desligada! Executando auto-recuperacao...")
+            novo = mfrc522.recover(leitor) ?? leitor
+            hw_gc()
+            out("[RFID] Auto-recuperacao concluida: ver={novo.version} | ok={novo.ok}")
+            novo
+        }
+        checks_rfid >= 30 and est.cartao_inserido == 0 : {
+            novo = mfrc522.recover(leitor) ?? leitor
+            hw_gc()
+            out("[RFID] Refresh preventivo (15 min): ver={novo.version} | ok={novo.ok}")
+            novo
+        }
+        _ : {
+            hw_gc()
+            leitor
+        }
+    }
+}
+
+prox_tick_rfid(t) = {
+    t >= 300 : 0
+    _ : t + 1
+}
+
+prox_checks_rfid(t, c) = {
+    t < 300 : c
+    c >= 30 : 0
+    _ : c + 1
+}
+
+atualizar_rfid(leitor, est, server_url, agora) = {
+    // Enquanto o cartao permanecer sobre o leitor (cartao_inserido == 1):
+    // NAO alterna a luz! So libera o proximo toque quando o cartao for retirado.
+    est.cartao_inserido == 1 : {
+        uid_pres = mfrc522.check_present(leitor) ?? ""
+        uid_pres != "" : {
+            // Cartao segue presente -> mantem estado atual da luz intacto
+            EstadoSentry(
+                est.energia_ligada, 1, est.corte_pendente,
+                est.uid_ativo, 0, est.inicio_corte_ms,
+                est.ultimo_pisca_ms, est.led_pisca, est.ultimo_uid_negado,
+                est.ultimo_negado_ms, est.ultimo_hb_ms, agora,
+                est.seq_req, est.falhas_api, est.ultimo_wifi_ms
+            )
+        }
+        _ : {
+            novas_falhas = est.falhas_presenca + 1
+            novas_falhas >= 3 : {
+                out("[RFID] Cartao retirado. Estado da luz mantido (energia={est.energia_ligada}). Pronto para proximo toque.")
+                EstadoSentry(
+                    est.energia_ligada, 0, est.corte_pendente,
+                    est.uid_ativo, 0, est.inicio_corte_ms,
+                    est.ultimo_pisca_ms, est.led_pisca, est.ultimo_uid_negado,
+                    est.ultimo_negado_ms, est.ultimo_hb_ms, agora,
+                    est.seq_req, est.falhas_api, est.ultimo_wifi_ms
+                )
+            }
+            _ : {
+                EstadoSentry(
+                    est.energia_ligada, 1, est.corte_pendente,
+                    est.uid_ativo, novas_falhas, est.inicio_corte_ms,
+                    est.ultimo_pisca_ms, est.led_pisca, est.ultimo_uid_negado,
+                    est.ultimo_negado_ms, est.ultimo_hb_ms, agora,
+                    est.seq_req, est.falhas_api, est.ultimo_wifi_ms
+                )
+            }
+        }
+    }
+
+    // Nenhum cartao no leitor (cartao_inserido == 0) -> aguarda novo toque
+    _ : {
+        uid = mfrc522.read_uid(leitor) ?? ""
+        uid == "" : est
+
+        // Se ja esta LIGADO -> valida se o cartao tem permissao para desligar
+        est.energia_ligada == 1 : {
+            uid == est.ultimo_uid_negado and (agora - est.ultimo_negado_ms) < DEBOUNCE_NEGADO_MS : est
+            _ : processar_desligamento_cartao(est, server_url, uid, agora)
+        }
+
+        // Se esta DESLIGADO -> valida no servidor (ou contingencia) e LIGA mantendo ligado
+        _ : {
+            uid == est.ultimo_uid_negado and (agora - est.ultimo_negado_ms) < DEBOUNCE_NEGADO_MS : est
+            _ : processar_acesso(est, server_url, uid, agora)
+        }
+    }
+}
+
+// ============================================================================
+// 10. LOOP PRINCIPAL SENTRY (100% RECURSAO DE CAUDA + WDT)
+// ============================================================================
+loop_sentry(leitor, server_url, cfg_ssid, cfg_pass, est, tick_rfid, checks_rfid, led_rede_on, ultimo_dht_ms) = {
+    wdt_feed()
+    agora = time_ms()
+    leitor1 = verificar_saude_rfid(leitor, est, tick_rfid, checks_rfid)
+    est0 = checar_botao_portal(est, agora)
+    est1 = atualizar_wifi(est0, cfg_ssid, cfg_pass, agora)
+    est2 = atualizar_heartbeat(leitor1, est1, server_url, agora)
+    est3 = atualizar_comandos_remotos(est2, server_url, agora)
+    prox_dht_ms = atualizar_telemetria(server_url, agora, ultimo_dht_ms)
+    led_prox = sincronizar_led_rede(est3, led_rede_on)
+    est4 = atualizar_rfid(leitor1, est3, server_url, agora)
+    sleep(80)
+    loop_sentry(leitor1, server_url, cfg_ssid, cfg_pass, est4, prox_tick_rfid(tick_rfid), prox_checks_rfid(tick_rfid, checks_rfid), led_prox, prox_dht_ms)
+}
+
+// ============================================================================
+// 11. BOOT FAIL-SECURE E INICIALIZACAO DO SISTEMA
+// ============================================================================
+out("============================================================")
+out("SENTRY - INICIALIZANDO FIRMWARE IOT DIX v0.1.0 (ESP32)")
+out("============================================================")
+
+// Configura GPIOs em modo Fail-Secure
+pin_mode(PINO_RELE, "saida")
+pin_mode(PINO_LED_OK, "saida")
+pin_mode(PINO_LED_ERRO, "saida")
+pin_mode(PINO_LED_REDE, "saida")
+pin_mode(PINO_BUZZER, "saida")
+pin_mode(PINO_BOTAO_PORTAL, "entrada", "pull_up")
+
+digital_write(PINO_RELE, 0)
+digital_write(PINO_LED_OK, 0)
+digital_write(PINO_LED_ERRO, 0)
+digital_write(PINO_LED_REDE, 0)
+digital_write(PINO_BUZZER, 0)
+
+// Inicia processo paralelo do LED D23 (piscando 500ms ate confirmar conexao com servidor)
+&proc_led_rede(1)
+
+// Garante valores padrao na NVS na primeira inicializacao (para ja aparecerem no Portal)
+inicializar_nvs_padrao() = {
+    flash_read("device_id", "") == "" : {
+        flash_write("device_id", DEVICE_ID)
+        flash_write("device_local", DEVICE_LOCAL)
+        flash_write("api_key", DEVICE_API_KEY)
+        true
+    }
+    _ : true
+}
+
+inicializar_nvs_padrao()
+
+// Carrega configuracoes persistidas da NVS real do ESP32
+cfg_ssid         = flash_read("ssid", WIFI_SSID_PADRAO)
+cfg_pass         = flash_read("pass", WIFI_SENHA_PADRAO)
+cfg_server_url   = flash_read("server_url", SERVER_URL_PADRAO)
+cfg_tempo_corte  = flash_read("tempo_corte", TEMPO_CORTE_PADRAO)
+cfg_device_id    = flash_read("device_id", DEVICE_ID)
+cfg_device_local = flash_read("device_local", DEVICE_LOCAL)
+out("[CONFIG] ID={cfg_device_id} ({cfg_device_local}) | SSID={cfg_ssid} | Servidor={cfg_server_url}")
+
+// Inicializa leitor RFID MFRC522 via SPI e pino do sensor DHT11 no GPIO 22 (D22)
+leitor_rfid = mfrc522.init(PINO_RFID_SCK, PINO_RFID_MOSI, PINO_RFID_MISO, PINO_RFID_SS, PINO_RFID_RST)
+out("[HARDWARE] MFRC522 versao={leitor_rfid.version} | ok={leitor_rfid.ok}")
+pin_mode(PINO_DHT, "entrada", "pull_up")
+hw_gc()
+
+// Ativa Watchdog de Hardware (15 segundos)
+wdt_init(15000)
+hw_gc()
+
+// Conecta ao Wi-Fi; se D4 fechado em GND, ou sem Wi-Fi, ou falhar, abre SENTRY-CONFIG
+conectar_ou_abrir_portal(ssid, senha) = {
+    digital_read(PINO_BOTAO_PORTAL) == 0 : {
+        beep(150)
+        ap_nome = "{AP_SSID_PREFIX}"
+        ip_ap = wifi_ap(ap_nome, AP_SENHA) ?? "192.168.4.1"
+        out("[PORTAL AP] D4 fechado com GND no boot! Wi-Fi '{ap_nome}' ativo (senha: {AP_SENHA}) -> http://{ip_ap}")
+        ip_ap
+    }
+    ssid == "" or ssid == "SUA_REDE_WIFI" : {
+        ap_nome = "{AP_SSID_PREFIX}"
+        ip_ap = wifi_ap(ap_nome, AP_SENHA) ?? "192.168.4.1"
+        out("[PORTAL AP] Sem Wi-Fi configurado! Conecte em '{ap_nome}' (senha: {AP_SENHA}) -> http://{ip_ap}")
+        ip_ap
+    }
+    _ : {
+        ip = wifi_connect(ssid, senha) ?? "0.0.0.0"
+        wifi_status() == "CONECTADO" : {
+            out("[WIFI] Conectado! IP={ip} | MAC={wifi_mac()}")
+            ip
+        }
+        _ : {
+            ap_nome = "{AP_SSID_PREFIX}"
+            ip_ap = wifi_ap(ap_nome, AP_SENHA) ?? "192.168.4.1"
+            out("[PORTAL AP] Falha no Wi-Fi '{ssid}'. Hotspot ativo: '{ap_nome}' -> http://{ip_ap}")
+            ip_ap
+        }
+    }
+}
+
+ip_atual = conectar_ou_abrir_portal(cfg_ssid, cfg_pass)
+
+// Sobe o servidor Web do Portal de Configuracao na porta 80 (acessivel via AP ou STA)
+portal_web_start(80, "SENTRY - {cfg_device_id}")
+out("[HTTP] Portal de configuracao ativo na porta 80 (http://{ip_atual})")
+
+// Envia primeiro heartbeat, telemetria DHT11 inicial e encerra sessoes antigas apos queda de energia
+hb_inicial_ok = enviar_heartbeat(cfg_server_url) ?? false
+enviar_fim_sessao(cfg_server_url, "DEVICE_REBOOT")
+enviar_telemetria_dht(cfg_server_url)
+
+portal_ativo_no_boot(ssid) = {
+    digital_read(PINO_BOTAO_PORTAL) == 0 or ssid == "" or ssid == "SUA_REDE_WIFI" : 1
+    _ : 0
+}
+
+falhas_iniciais(hb_ok) = {
+    hb_ok == true : 0
+    _ : 1
+}
+
+led_inicial_rede(hb_ok) = {
+    hb_ok == true : {
+        send("led_rede", "desligar")
+        0
+    }
+    _ : 1
+}
+
+out("[PRONTO] Modo TOGGLE ativo: encoste o cartao 1x para LIGAR e novamente para DESLIGAR.")
+t0 = time_ms()
+portal_boot = portal_ativo_no_boot(cfg_ssid)
+falhas_boot = falhas_iniciais(hb_inicial_ok)
+led_boot = led_inicial_rede(hb_inicial_ok)
+estado_inicial = EstadoSentry(0, 0, portal_boot, "", 0, 0, 0, 0, "", 0, t0, 0, 1, falhas_boot, t0)
+loop_sentry(leitor_rfid, cfg_server_url, cfg_ssid, cfg_pass, estado_inicial, 0, 0, led_boot, t0)
