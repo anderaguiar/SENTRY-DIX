@@ -3142,11 +3142,11 @@ dix_wifi_connect(Ssid, Senha) ->
                                     %% Usa pico:wifi_reconnect/2 mantendo o gen_statem vivo.
                                     put(pico_boot_retry_cnt, 0),
                                     case catch pico:wifi_reconnect(SsidStr, SenhaStr) of
-                                        ok -> dix_wifi_wait_ip_loop(25);
+                                        ok -> dix_wifi_wait_ip_loop(12);
                                         _ ->
                                             dix_wifi_stop_safe(),
                                             case dix_wifi_start_sta_mcu(SsidStr, SenhaStr) of
-                                                ok -> dix_wifi_wait_ip_loop(25);
+                                                ok -> dix_wifi_wait_ip_loop(12);
                                                 _  -> dix_str('0.0.0.0')
                                             end
                                     end
@@ -3438,7 +3438,7 @@ dix_http_open_and_send_mcu(Host, Port, ReqBin, _CacheKey) ->
                             put(pico_http_worker_busy, {busy, Ref}),
                             io:format(\"[HTTP] 4.send_w pid=~p~n\", [Worker]),
                             Worker ! {dix_id(http_req), Pai, Ref, IpTuple, Port, ReqBin},
-                            Res = case dix_recv_ref_wdt_mcu(Ref, 10000) of
+                            Res = case dix_recv_ref_wdt_mcu(Ref, 3000) of
                                 {ok_msg, Val} ->
                                     io:format(\"[HTTP] 5.resp_ok~n\"),
                                     put(pico_http_worker_busy, idle),
@@ -3517,7 +3517,7 @@ dix_socket_recv_loop_mcu(_Sock, Acc, 0, _TotalBytes) ->
 dix_socket_recv_loop_mcu(_Sock, Acc, _MaxReads, TotalBytes) when TotalBytes >= 2048 ->
     dix_concat_bins_mcu(lists:reverse(Acc));
 dix_socket_recv_loop_mcu(Sock, Acc, MaxReads, TotalBytes) ->
-    case catch socket:recv(Sock, 0, 3500) of
+    case catch socket:recv(Sock, 0, 2000) of
         {ok, Data} when is_binary(Data), byte_size(Data) > 0 ->
             Sz = byte_size(Data),
             if
