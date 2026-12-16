@@ -99,6 +99,15 @@ if not exist "%AVM%" (
 )
 
 :gravar_avm
+if exist "%AVM%.sha256" (
+    echo [SEGURANCA] Validando integridade SHA-256 de %AVM%...
+    python -c "import hashlib, sys; p=sys.argv[1]; exp=open(p+'.sha256').read().strip().split()[0].lower(); got=hashlib.sha256(open(p,'rb').read()).hexdigest().lower(); sys.exit(0 if exp==got else 1)" "%AVM%"
+    if errorlevel 1 (
+        echo [ERRO] Falha na verificacao SHA-256 de %AVM%! Arquivo corrompido ou adulterado. Gravacao abortada.
+        exit /b 1
+    )
+    echo [SEGURANCA] SHA-256 verificado com sucesso!
+)
 echo [DIX-ESP32] Gravando %AVM% em %PORTA% [chip=%CHIP%, offset=0x210000]...
 python -m esptool --chip %CHIP% --port %PORTA% --baud 460800 write-flash 0x210000 "%AVM%"
 if errorlevel 1 (

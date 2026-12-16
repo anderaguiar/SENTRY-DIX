@@ -1,0 +1,16 @@
+// ============================================================================
+// REGRAS DE DOMINIO E SEGURANCA DO PROJETO (SECURITY/regras.dix)
+// Edite este arquivo com os limites fisicos e politicas do SEU projeto.
+// Importe no seu codigo com: import "SECURITY/regras"
+// ============================================================================
+
+dentro_da_faixa(valor, minimo, maximo) = {
+    valor < minimo : false
+    valor > maximo : false
+    _ : true
+}
+
+validar_faixa(valor, minimo, maximo, padrao) = {
+    dentro_da_faixa(valor, minimo, maximo) == true : valor
+    _ : padrao
+}

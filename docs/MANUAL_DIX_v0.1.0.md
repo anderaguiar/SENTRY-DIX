@@ -675,3 +675,187 @@ out("DHT11 -> Temp={temp_c}C | Umid={umid}% | Status={dht_st}")
 | 16 | `16_porcentagem_e_regra3.dix` | `pct` (todas as 7 regras de porcentagem), `regra3` (direta/inversa) e `regra3_composta` |
 | 17 | `17_potencia_e_raizes.dix` | Exponenciação e radiciação sem funções (`**`) e com funções (`pow`/`potencia`, `sqrt`/`raiz`, `root`) |
 | 18 | `18_biblioteca_bme280.dix` | `import "bme280"` (temperatura, umidade e pressão barométrica I2C — `read()` e `read_int_x100()`) |
+| 19 | `19_seguranca_dominio.dix` | Segurança nativa IoT: pasta `SECURITY/`, `import "SECURITY/regras"`, faixa segura, histerese e `fail_safe` |
+
+---
+
+## 9. Segurança Nativa para IoT e Sistemas Embarcados
+
+A linguagem **DIX** incorpora segurança defensiva diretamente no compilador, no empacotador de firmware e no runtime embarcado — mantendo a experiência leve no dia a dia (`dev`) e rigorosa em produção (`--prod` ou `SECURITY/policy.conf`).
+
+### 9.1. Arquitetura de Segurança em Camadas
+
+A DIX separa rigorosamente **drivers de hardware** (`BIBLIOTECAS/`) de **regras de domínio e segurança do projeto** (`SECURITY/`):
+
+```text
++-------------------------------------------------------------------------+
+| 1. PROJETO DO USUARIO                                                   |
+|    BIBLIOTECAS/  -> Apenas drivers de hardware (MFRC522, DHT, BME280)   |
+|    SECURITY/     -> Criada automaticamente pela DIX no projeto:         |
+|                     - policy.conf        (politica: modo=dev|prod)      |
+|                     - regras.dix         (utilitarios de faixa segura)  |
+|                     - <dominio>_seguranca.dix (regras isoladas por uso) |
++-------------------------------------------------------------------------+
+                                   |
+                                   v
++-------------------------------------------------------------------------+
+| 2. COMPILADOR DIX (dix_lexer -> dix_parser -> dix_verificador)          |
+|    -> dix_sec_lint.erl (Auditoria Estatica na AST)                      |
+|       - Modo dev  (padrao): avisa sem bloquear                          |
+|       - Modo prod (--prod ou policy.conf): bloqueia SEC001-SEC003       |
++-------------------------------------------------------------------------+
+                                   |
+                                   v
++-------------------------------------------------------------------------+
+| 3. EMPACOTAMENTO & FLASH (dix_compilador -> flash_esp32.bat)            |
+|    - Gera build/<app>.avm + build/<app>.avm.sha256 (SHA-256)            |
+|    - flash_esp32.bat valida o hash SHA-256 antes de gravar no ESP32     |
++-------------------------------------------------------------------------+
+                                   |
+                                   v
++-------------------------------------------------------------------------+
+| 4. RUNTIME EMBARCADO (AtomVM-DIX / ESP32 / Pico W)                      |
+|    - Portal Web nativo com portal_pin opcional (NVS) + HTTP 403         |
+|    - Headers: X-Content-Type-Options: nosniff | Cache-Control: no-store |
+|    - Processos paralelos (&proc), fallback ??, Watchdog (wdt_init)      |
++-------------------------------------------------------------------------+
+```
+
+### 9.2. Pasta `SECURITY/` do Projeto (Criação Automática e Domínios Isolados)
+
+Sempre que um projeto DIX é executado (`-i`) ou compilado (`-c`), o compilador garante automaticamente a criação da pasta `SECURITY/` no diretório do projeto (sem sobrescrever arquivos já existentes):
+
+- **`SECURITY/policy.conf`:** define a política de auditoria daquele projeto:
+  ```ini
+  # modo = dev  -> exibe avisos educativos sem bloquear o build
+  # modo = prod -> bloqueia o build em falhas criticas (SEC001-SEC003)
+  # modo = off  -> desativa o lint de seguranca neste projeto
+  modo=dev
+  exigir_wdt=true
+  ```
+- **`SECURITY/regras.dix`:** template inicial com `dentro_da_faixa(valor, min, max)` e `validar_faixa(valor, min, max, padrao)`.
+- **Módulos de domínio isolados:** para projetos maiores, recomenda-se criar um arquivo específico dentro de `SECURITY/` para cada problema/sensor (ex.: `SECURITY/dht11_seguranca.dix`, `SECURITY/acesso_seguranca.dix`). O compilador e o verificador resolvem automaticamente `import "SECURITY/<modulo>"` (ou `import "<modulo>"`).
+
+### 9.3. Lint Estático na AST (`dix_sec_lint`) e Flags da CLI
+
+| Comando / Flag | Comportamento |
+| :--- | :--- |
+| `.\dix.bat -c -esp32 src\app.dix` | Usa `SECURITY/policy.conf` (padrão `dev`: exibe avisos educativos e compila normalmente) |
+| `.\dix.bat -c -esp32 --prod src\app.dix` | Ativa modo produção (`--strict-sec` é sinônimo): **bloqueia o build** em `SEC001`, `SEC002` ou `SEC003` |
+| `.\dix.bat -c -esp32 --no-sec-lint src\app.dix` | Desativa o lint de segurança temporariamente |
+
+#### Regras Auditadas Automaticamente
+
+| Código | Severidade em `--prod` | O que detecta |
+| :---: | :---: | :--- |
+| **`SEC001`** | **Erro (bloqueia)** | Credenciais literais não vazias em variáveis sensíveis (`*SENHA*`, `*PASS*`, `*API_KEY*`, `*TOKEN*`, `*SECRET*`) |
+| **`SEC002`** | **Erro (bloqueia)** | URL `http://` apontando para internet externa sem TLS *(IPs de rede local `10.*`, `192.168.*`, `172.16–31.*` e `localhost` geram apenas aviso informativo e não bloqueiam)* |
+| **`SEC003`** | **Erro (bloqueia)** | `wifi_ap(ssid, senha)` com senha vazia ou menor que 8 caracteres (requisito WPA2) |
+| **`SEC101`** | Aviso | Bloco de guardas condicionais (`:`) sem cláusula fallback `_ :` |
+| **`SEC102`** | Aviso | Chamadas críticas de rede/hardware (`http_get`, `http_post`, `wifi_connect`, `wifi_ap`, `dht_read_raw`, `ir_send_saved`) sem operador de fallback `??` |
+| **`SEC103`** | Aviso (MCU) | Firmware embarcado com `digital_write` sem `wdt_init(...)` declarado no módulo |
+
+### 9.4. Integridade Criptográfica `SHA-256` no Build e no Flash
+
+Ao compilar para ESP32 ou Pico W, o compilador calcula o hash `SHA-256` do pacote `.avm` e grava automaticamente `build/<app>.avm.sha256`:
+
+```text
+ -> SHA-256 (meu_app.avm): 7380b3ab4be813713bc1636ad1cb39e8cdcd8ca93d2ded9987dbea1d56849a3d
+```
+
+Ao gravar com `.\flash_esp32.bat COM9 build\meu_app.avm`, o script verifica automaticamente o arquivo `.sha256` antes de acionar o `esptool` — abortando imediatamente a gravação se houver qualquer bit corrompido ou adulterado.
+
+### 9.5. Endurecimento do Portal Web Nativo (`portal_pin`)
+
+O servidor HTTP embarcado (`portal_web_start/2`) inclui:
+- Headers defensivos automáticos: `X-Content-Type-Options: nosniff` e `Cache-Control: no-store`.
+- **Proteção opcional por `portal_pin` na NVS:** se o campo *Novo PIN Portal* for preenchido no formulário web, as rotas críticas (`/salvar`, `/esquecer`, `/ir/aprender_on`, `/ir/aprender_off`) passam a exigir o PIN correto, retornando **HTTP `403 Forbidden`** para tentativas não autorizadas. Se o PIN ficar vazio, o portal mantém o acesso livre padrão.
+
+### 9.6. Exemplos Práticos de Domínio Seguro
+
+#### Exemplo A — Domínio isolado para sensor DHT11 (`SECURITY/dht11_seguranca.dix`)
+
+```dix
+TEMP_MIN_DHT11() = 0
+TEMP_MAX_DHT11() = 55
+UMID_MIN_DHT11() = 10
+UMID_MAX_DHT11() = 99
+
+temperatura_valida(temp) = {
+    temp < TEMP_MIN_DHT11() : false
+    temp > TEMP_MAX_DHT11() : false
+    _ : true
+}
+
+umidade_valida(umid) = {
+    umid < UMID_MIN_DHT11() : false
+    umid > UMID_MAX_DHT11() : false
+    _ : true
+}
+
+validar_frame(bytes) = {
+    bytes.len() != 5 : false
+    _ : {
+        b0 = bytes[0]
+        b1 = bytes[1]
+        b2 = bytes[2]
+        b3 = bytes[3]
+        b4 = bytes[4]
+        chk = ((b0 + b1) + (b2 + b3)) band 255
+        (b0 == 0 and b1 == 0 and b2 == 0 and b3 == 0 and b4 == 0) : false
+        chk == (b4 band 255) : true
+        _ : false
+    }
+}
+
+leitura_valida(bytes) = {
+    validar_frame(bytes) == false : false
+    _ : {
+        temperatura_valida(bytes[2]) == true and umidade_valida(bytes[0]) == true : true
+        _ : false
+    }
+}
+```
+
+#### Exemplo B — Proteção de Setpoint, Histerese e Fail-Safe (`src/19_seguranca_dominio.dix`)
+
+```dix
+import "SECURITY/regras"
+
+struct ControladorTermico {
+    setpoint_atual, temp_min, temp_max, histerese, estado_atuador, em_fail_safe
+}
+
+termico_atualizar_setpoint(ctrl, novo_alvo) = {
+    regras.dentro_da_faixa(novo_alvo, ctrl.temp_min, ctrl.temp_max) == true : {
+        ControladorTermico(novo_alvo, ctrl.temp_min, ctrl.temp_max,
+                           ctrl.histerese, ctrl.estado_atuador, ctrl.em_fail_safe)
+    }
+    _ : ctrl
+}
+
+termico_avaliar(ctrl, temp_atual) = {
+    ctrl.em_fail_safe == true : ctrl
+    regras.dentro_da_faixa(temp_atual, -50, 120) == false : {
+        ControladorTermico(ctrl.setpoint_atual, ctrl.temp_min, ctrl.temp_max,
+                           ctrl.histerese, "seguro", true)
+    }
+    temp_atual >= (ctrl.setpoint_atual + ctrl.histerese) : {
+        ControladorTermico(ctrl.setpoint_atual, ctrl.temp_min, ctrl.temp_max,
+                           ctrl.histerese, "ligado", false)
+    }
+    temp_atual <= (ctrl.setpoint_atual - ctrl.histerese) : {
+        ControladorTermico(ctrl.setpoint_atual, ctrl.temp_min, ctrl.temp_max,
+                           ctrl.histerese, "desligado", false)
+    }
+    _ : ctrl
+}
+```
+
+### 9.7. Suíte Automatizada de Testes de Segurança
+
+Para validar todas as garantias de segurança da linguagem DIX (`SECURITY/`, `dev`/`--prod`, `SHA-256` e `19_seguranca_dominio.dix`), execute:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File testes\testar_seguranca.ps1
+```

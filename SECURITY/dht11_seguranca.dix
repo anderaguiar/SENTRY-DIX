@@ -1,0 +1,51 @@
+// ============================================================================
+// REGRAS DE DOMINIO E SEGURANCA EXCLUSIVAS DO SENSOR DHT11
+// Arquivo : SECURITY/dht11_seguranca.dix
+// Uso     : import "SECURITY/dht11_seguranca"
+// ============================================================================
+// Isola a validacao de protocolo (checksum 5 bytes) e os limites fisicos
+// aceitaveis para o sensor DHT11 (temperatura 0..55 C | umidade 10..99 %).
+// ============================================================================
+
+TEMP_MIN_DHT11() = 0
+TEMP_MAX_DHT11() = 55
+UMID_MIN_DHT11() = 10
+UMID_MAX_DHT11() = 99
+
+temperatura_valida(temp) = {
+    temp < TEMP_MIN_DHT11() : false
+    temp > TEMP_MAX_DHT11() : false
+    _ : true
+}
+
+umidade_valida(umid) = {
+    umid < UMID_MIN_DHT11() : false
+    umid > UMID_MAX_DHT11() : false
+    _ : true
+}
+
+validar_frame(bytes) = {
+    bytes.len() != 5 : false
+    _ : {
+        b0 = bytes[0]
+        b1 = bytes[1]
+        b2 = bytes[2]
+        b3 = bytes[3]
+        b4 = bytes[4]
+        chk = ((b0 + b1) + (b2 + b3)) band 255
+        (b0 == 0 and b1 == 0 and b2 == 0 and b3 == 0 and b4 == 0) : false
+        chk == (b4 band 255) : true
+        _ : false
+    }
+}
+
+// Valida simultaneamente protocolo (5 bytes + checksum) e dominio fisico DHT11
+leitura_valida(bytes) = {
+    validar_frame(bytes) == false : false
+    _ : {
+        umid = bytes[0]
+        temp = bytes[2]
+        temperatura_valida(temp) == true and umidade_valida(umid) == true : true
+        _ : false
+    }
+}

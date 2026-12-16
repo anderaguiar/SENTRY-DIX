@@ -281,9 +281,11 @@ resolver_caminho_verif(CaminhoMod) ->
     Candidatos = [
         CaminhoStr,
         filename:join("src", CaminhoStr),
+        filename:join("SECURITY", CaminhoStr),
         filename:join("BIBLIOTECAS", CaminhoStr),
         CaminhoStr ++ ".dix",
         filename:join("src", CaminhoStr ++ ".dix"),
+        filename:join("SECURITY", CaminhoStr ++ ".dix"),
         filename:join("BIBLIOTECAS", CaminhoStr ++ ".dix"),
         filename:join(["BIBLIOTECAS", NomeUpper, NomeBase ++ ".dix"]),
         filename:join(["BIBLIOTECAS", NomeBase, NomeBase ++ ".dix"])

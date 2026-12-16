@@ -23,6 +23,7 @@
 // ============================================================================
 
 import "mfrc522"
+import "SECURITY/dht11_seguranca"
 
 // ============================================================================
 // 1. CONFIGURACOES PADRAO (FALLBACK CASO NVS AINDA NAO TENHA SIDO GRAVADA)
@@ -274,26 +275,11 @@ enviar_heartbeat(server_url) = {
     }
 }
 
-validar_frame_dht11(bytes) = {
-    bytes.len() != 5 : false
-    _ : {
-        b0 = bytes[0]
-        b1 = bytes[1]
-        b2 = bytes[2]
-        b3 = bytes[3]
-        b4 = bytes[4]
-        chk = ((b0 + b1) + (b2 + b3)) band 255
-        (b0 == 0 and b1 == 0 and b2 == 0 and b3 == 0 and b4 == 0) : false
-        chk == (b4 band 255) : true
-        _ : false
-    }
-}
-
 enviar_telemetria_dht(server_url, falhas_api) = {
     // 30ms garante >= 20ms reais no FreeRTOS (tick de 10ms) acima dos 18ms minimos do DHT11
     bytes = dht_read_raw(PINO_DHT, 30) ?? []
-    validar_frame_dht11(bytes) == false : {
-        out("[DHT11] Falha na leitura no GPIO 22 (D22).")
+    dht11_seguranca.leitura_valida(bytes) == false : {
+        out("[DHT11] Leitura rejeitada (falha ou fora da faixa segura 0..55C / 10..99%).")
         false
     }
     _ : {

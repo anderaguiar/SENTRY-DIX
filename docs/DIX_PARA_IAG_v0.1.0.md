@@ -298,3 +298,8 @@ Antes de devolver qualquer código DIX ao usuário, verifique mentalmente todos 
 8. Para comparação estrita de valor e tipo usei `===` / `!==`; para checagem de tipo usei `typeof(x)` / `is_*`.
 9. Para **DHT11/DHT22** e **BME280** físicos na Pico W (RP2040 / AtomVM v0.6.6-dix), usei `import "dht"` + `dht.read_int_x10(sensor)` ou `import "bme280"` + `bme280.read_int_x100(sensor)` (100% inteiro/string, evitando aritmética `float` no Cortex-M0+).
 10. Em loops embarcados 24/7 com processos paralelos (`&func()`, `register`/`whereis`, `send`/`recv`), usei `expr ?? padrao` (ou `expr ? padrao`) para fallback seguro e respeitei o limite físico do Watchdog do RP2040 (`wdt_init(8000)`, máx. `8300 ms`).
+11. **Segurança IoT (`SECURITY/` e `--prod`):**
+    - `BIBLIOTECAS/` contém apenas drivers de hardware; regras de domínio específicas do projeto ficam em arquivos dedicados dentro de `SECURITY/` (ex.: `SECURITY/dht11_seguranca.dix`, importado via `import "SECURITY/dht11_seguranca"`).
+    - A pasta `SECURITY/` (`policy.conf` + `regras.dix`) é criada automaticamente pela DIX.
+    - Para passar em `--prod` (`dix_sec_lint`), não deixar senhas/tokens literais hardcoded (`SEC001`), não usar `http://` externo sem TLS (`SEC002`), usar senha `>= 8` chars em `wifi_ap` (`SEC003`), incluir `_ :` em guardas (`SEC101`), proteger chamadas de rede/hardware com `??` (`SEC102`) e inicializar `wdt_init(...)` em projetos MCU (`SEC103`).
+    - Pacotes `.avm` geram automaticamente `.avm.sha256`, validado pelo `flash_esp32.bat` antes da gravação.

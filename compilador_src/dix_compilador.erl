@@ -138,6 +138,12 @@ extrair_opcoes_globais_cli([Flag | Resto]) when Flag == "--warn-types"; Flag == 
 extrair_opcoes_globais_cli([Flag | Resto]) when Flag == "--show-types"; Flag == "-show-types" ->
     application:set_env(kernel, dix_show_types, true),
     extrair_opcoes_globais_cli(Resto);
+extrair_opcoes_globais_cli([Flag | Resto]) when Flag == "--prod"; Flag == "-prod"; Flag == "--strict-sec"; Flag == "-strict-sec" ->
+    application:set_env(kernel, dix_sec_mode, prod),
+    extrair_opcoes_globais_cli(Resto);
+extrair_opcoes_globais_cli([Flag | Resto]) when Flag == "--no-sec-lint"; Flag == "-no-sec-lint" ->
+    application:set_env(kernel, dix_sec_mode, off),
+    extrair_opcoes_globais_cli(Resto);
 extrair_opcoes_globais_cli([H | Resto]) ->
     [H | extrair_opcoes_globais_cli(Resto)].
 
@@ -254,14 +260,20 @@ rodar(NomeArquivo) ->
             Codigo = binary_to_list(Binario) ++ "\n",
             case analisar_codigo_dix(Caminho, Codigo) of
                 {ok, AST} ->
+                    dix_sec_lint:garantir_pasta_security(case application:get_env(kernel, dix_sec_mode) of {ok, M0} -> M0; _ -> auto end),
                     case dix_verificador:verificar(AST) of
                         ok ->
-                            try dix_interpretador:executar(AST) of
-                                ResExec -> ResExec
-                            catch
-                                Class:Reason ->
-                                    reportar_erro_execucao_dix(Caminho, Codigo, Class, Reason),
-                                    {error, {execucao, Reason}}
+                            case dix_sec_lint:verificar(AST) of
+                                {error, ErrosSec} ->
+                                    {error, ErrosSec};
+                                ok ->
+                                    try dix_interpretador:executar(AST) of
+                                        ResExec -> ResExec
+                                    catch
+                                        Class:Reason ->
+                                            reportar_erro_execucao_dix(Caminho, Codigo, Class, Reason),
+                                            {error, {execucao, Reason}}
+                                    end
                             end;
                         {error, Erros} ->
                             {error, Erros}
@@ -287,11 +299,17 @@ compilar(NomeArquivo, ManterErl) ->
             Codigo = binary_to_list(Binario) ++ "\n",
             case analisar_codigo_dix(Caminho, Codigo) of
                 {ok, AST} ->
+                    dix_sec_lint:garantir_pasta_security(case application:get_env(kernel, dix_sec_mode) of {ok, M0} -> M0; _ -> auto end),
                     case dix_verificador:verificar(AST) of
                         {error, Erros} ->
                             {error, Erros};
                         ok ->
-                            compilar_ast(Caminho, AST, ManterErl)
+                            case dix_sec_lint:verificar(AST) of
+                                {error, ErrosSec} ->
+                                    {error, ErrosSec};
+                                ok ->
+                                    compilar_ast(Caminho, AST, ManterErl)
+                            end
                     end;
                 {error, Erro} ->
                     {error, Erro}
@@ -920,6 +938,11 @@ gerar_pacote_avm(NomeModulo, DirBuild) ->
     SecaoEnd  = <<0:32/big, 0:32/big, 0:32/big, "end", 0>>,
     AvmBin = <<Header/binary, SecaoBeam/binary, SecaoEnd/binary>>,
     ok = file:write_file(ArquivoAvm, AvmBin),
+    HashBin = crypto:hash(sha256, AvmBin),
+    HashHex = lists:flatten([io_lib:format("~2.16.0b", [B]) || <<B>> <= HashBin]),
+    ArquivoSha = ArquivoAvm ++ ".sha256",
+    ok = file:write_file(ArquivoSha, list_to_binary(HashHex ++ "  " ++ NomeModulo ++ ".avm\n")),
+    io:format(" -> SHA-256 (~s.avm): ~s~n", [NomeModulo, HashHex]),
     ArquivoAvm.
 
 %% Remove chunks de debug/OTP28 desnecessarios, converte AtU8 para contagem positiva
@@ -1047,9 +1070,11 @@ resolver_caminho(NomeArquivo) ->
     Candidatos = [
         CaminhoStr,
         filename:join("src", CaminhoStr),
+        filename:join("SECURITY", CaminhoStr),
         filename:join("BIBLIOTECAS", CaminhoStr),
         CaminhoStr ++ ".dix",
         filename:join("src", CaminhoStr ++ ".dix"),
+        filename:join("SECURITY", CaminhoStr ++ ".dix"),
         filename:join("BIBLIOTECAS", CaminhoStr ++ ".dix"),
         filename:join(["BIBLIOTECAS", NomeUpper, NomeBase ++ ".dix"]),
         filename:join(["BIBLIOTECAS", NomeBase, NomeBase ++ ".dix"])
@@ -1488,12 +1513,30 @@ dix_qs_get(Chave, Pares, Padrao) ->
     end.
 
 dix_portal_http_resp(Ctype, BodyBin) ->
+    dix_portal_http_resp_status(<<\"200 OK\">>, Ctype, BodyBin).
+
+dix_portal_http_resp_status(StatusBin, Ctype, BodyBin) ->
     Len = list_to_binary(integer_to_list(byte_size(BodyBin))),
     iolist_to_binary([
-        <<\"HTTP/1.0 200 OK\r\nContent-Type: \">>, Ctype,
-        <<\"\r\nConnection: close\r\nContent-Length: \">>, Len,
+        <<\"HTTP/1.0 \">>, StatusBin,
+        <<\"\r\nContent-Type: \">>, Ctype,
+        <<\"\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: \">>, Len,
         <<\"\r\n\r\n\">>, BodyBin
     ]).
+
+dix_portal_check_pin(Qs) ->
+    PinSalvo = dix_to_string(dix_flash_read(dix_str('portal_pin'), dix_str(''))),
+    case PinSalvo of
+        [] -> true;
+        _ ->
+            Pares = dix_parse_qs(Qs),
+            PinIn = dix_qs_get(dix_str('pin'), Pares, []),
+            PinIn == PinSalvo
+    end.
+
+dix_portal_403_resp() ->
+    Html = <<\"<!doctype html><html><meta charset=utf-8><body style='font-family:sans-serif;background:#0f172a;color:#fff;padding:24px'><h2>403 - PIN invalido</h2><p>Informe o PIN do portal para alterar configuracoes.</p><a href=/ style='color:#38bdf8'>Voltar</a></body></html>\">>,
+    {dix_portal_http_resp_status(<<\"403 Forbidden\">>, <<\"text/html; charset=utf-8\">>, Html), false}.
 
 dix_ir_list_to_bin_mcu([]) -> <<>>;
 dix_ir_list_to_bin_mcu(Lista) ->
@@ -1602,9 +1645,15 @@ dix_portal_dispatch_mcu(PathQ, Titulo) ->
     PIrTOff = dix_str('/ir/testar_off'),
     case Path of
         PIrLOn ->
-            {dix_portal_http_resp(<<\"text/html; charset=utf-8\">>, dix_portal_ir_learn_html(<<\"LIGAR AC\">>, dix_id(ac_on))), false};
+            case dix_portal_check_pin(Qs) of
+                true  -> {dix_portal_http_resp(<<\"text/html; charset=utf-8\">>, dix_portal_ir_learn_html(<<\"LIGAR AC\">>, dix_id(ac_on))), false};
+                false -> dix_portal_403_resp()
+            end;
         PIrLOff ->
-            {dix_portal_http_resp(<<\"text/html; charset=utf-8\">>, dix_portal_ir_learn_html(<<\"DESLIGAR AC\">>, dix_id(ac_off))), false};
+            case dix_portal_check_pin(Qs) of
+                true  -> {dix_portal_http_resp(<<\"text/html; charset=utf-8\">>, dix_portal_ir_learn_html(<<\"DESLIGAR AC\">>, dix_id(ac_off))), false};
+                false -> dix_portal_403_resp()
+            end;
         PIrTOn ->
             {dix_portal_http_resp(<<\"text/html; charset=utf-8\">>, dix_portal_ir_test_html(<<\"LIGAR AC\">>, dix_str('ac_on'))), false};
         PIrTOff ->
@@ -1628,44 +1677,56 @@ dix_portal_dispatch_mcu(PathQ, Titulo) ->
             ]),
             {dix_portal_http_resp(<<\"application/json; charset=utf-8\">>, Json), false};
         PSalvar ->
-            Pares = dix_parse_qs(Qs),
-            SsidOld = dix_to_string(dix_flash_read(dix_str('ssid'), dix_str(''))),
-            PassOld = dix_to_string(dix_flash_read(dix_str('pass'), dix_str(''))),
-            SrvOld  = dix_to_string(dix_flash_read(dix_str('server_url'), dix_str(''))),
-            DevIdOld = dix_to_string(dix_flash_read(dix_str('device_id'), dix_str(''))),
-            DevLocOld = dix_to_string(dix_flash_read(dix_str('device_local'), dix_str(''))),
-            KeyOld = dix_to_string(dix_flash_read(dix_str('api_key'), dix_str(''))),
-            SsidNew = dix_qs_get(dix_str('ssid'), Pares, SsidOld),
-            PassIn  = dix_qs_get(dix_str('pass'), Pares, []),
-            PassNew = case PassIn == [] andalso SsidNew == SsidOld of true -> PassOld; false -> PassIn end,
-            SrvNew  = dix_qs_get(dix_str('server_url'), Pares, SrvOld),
-            DevIdNew = dix_qs_get(dix_str('device_id'), Pares, DevIdOld),
-            DevLocNew = dix_qs_get(dix_str('device_local'), Pares, DevLocOld),
-            KeyIn = dix_qs_get(dix_str('api_key'), Pares, []),
-            KeyNew = case KeyIn == [] of true -> KeyOld; false -> KeyIn end,
-            CorteStr = dix_qs_get(dix_str('tempo_corte'), Pares, dix_str('5')),
-            CorteVal0 = case catch list_to_integer(CorteStr) of N when is_integer(N) -> N; _ -> 5 end,
-            CorteVal = if CorteVal0 < 0 -> 0; CorteVal0 > 3600 -> 3600; true -> CorteVal0 end,
-            dix_flash_write(dix_str('ssid'), SsidNew),
-            dix_flash_write(dix_str('pass'), PassNew),
-            dix_flash_write(dix_str('server_url'), SrvNew),
-            dix_flash_write(dix_str('device_id'), DevIdNew),
-            dix_flash_write(dix_str('device_local'), DevLocNew),
-            dix_flash_write(dix_str('api_key'), KeyNew),
-            dix_flash_write(dix_str('tempo_corte'), CorteVal),
-            Html = iolist_to_binary([
-                <<\"<!doctype html><html><meta charset=utf-8><body style='font-family:sans-serif;background:#0f172a;color:#fff;padding:24px'><h2>Salvo!</h2><p>ID: \">>,
-                dix_portal_utf8(DevIdNew), <<\"<br>Local: \">>, dix_portal_utf8(DevLocNew),
-                <<\"<br>SSID: \">>, dix_portal_utf8(SsidNew), <<\"<br>Servidor: \">>, dix_portal_utf8(SrvNew),
-                <<\"<br>Corte: \">>, list_to_binary(integer_to_list(CorteVal)),
-                <<\"s</p><p>Reiniciando...</p></body></html>\">>
-            ]),
-            {dix_portal_http_resp(<<\"text/html; charset=utf-8\">>, Html), true};
+            case dix_portal_check_pin(Qs) of
+                false -> dix_portal_403_resp();
+                true ->
+                    Pares = dix_parse_qs(Qs),
+                    SsidOld = dix_to_string(dix_flash_read(dix_str('ssid'), dix_str(''))),
+                    PassOld = dix_to_string(dix_flash_read(dix_str('pass'), dix_str(''))),
+                    SrvOld  = dix_to_string(dix_flash_read(dix_str('server_url'), dix_str(''))),
+                    DevIdOld = dix_to_string(dix_flash_read(dix_str('device_id'), dix_str(''))),
+                    DevLocOld = dix_to_string(dix_flash_read(dix_str('device_local'), dix_str(''))),
+                    KeyOld = dix_to_string(dix_flash_read(dix_str('api_key'), dix_str(''))),
+                    PinOld = dix_to_string(dix_flash_read(dix_str('portal_pin'), dix_str(''))),
+                    SsidNew = dix_qs_get(dix_str('ssid'), Pares, SsidOld),
+                    PassIn  = dix_qs_get(dix_str('pass'), Pares, []),
+                    PassNew = case PassIn == [] andalso SsidNew == SsidOld of true -> PassOld; false -> PassIn end,
+                    SrvNew  = dix_qs_get(dix_str('server_url'), Pares, SrvOld),
+                    DevIdNew = dix_qs_get(dix_str('device_id'), Pares, DevIdOld),
+                    DevLocNew = dix_qs_get(dix_str('device_local'), Pares, DevLocOld),
+                    KeyIn = dix_qs_get(dix_str('api_key'), Pares, []),
+                    KeyNew = case KeyIn == [] of true -> KeyOld; false -> KeyIn end,
+                    PinNovoIn = dix_qs_get(dix_str('novo_pin'), Pares, []),
+                    PinFinal = case PinNovoIn == [] of true -> PinOld; false -> PinNovoIn end,
+                    CorteStr = dix_qs_get(dix_str('tempo_corte'), Pares, dix_str('5')),
+                    CorteVal0 = case catch list_to_integer(CorteStr) of N when is_integer(N) -> N; _ -> 5 end,
+                    CorteVal = if CorteVal0 < 0 -> 0; CorteVal0 > 3600 -> 3600; true -> CorteVal0 end,
+                    dix_flash_write(dix_str('ssid'), SsidNew),
+                    dix_flash_write(dix_str('pass'), PassNew),
+                    dix_flash_write(dix_str('server_url'), SrvNew),
+                    dix_flash_write(dix_str('device_id'), DevIdNew),
+                    dix_flash_write(dix_str('device_local'), DevLocNew),
+                    dix_flash_write(dix_str('api_key'), KeyNew),
+                    dix_flash_write(dix_str('portal_pin'), PinFinal),
+                    dix_flash_write(dix_str('tempo_corte'), CorteVal),
+                    Html = iolist_to_binary([
+                        <<\"<!doctype html><html><meta charset=utf-8><body style='font-family:sans-serif;background:#0f172a;color:#fff;padding:24px'><h2>Salvo!</h2><p>ID: \">>,
+                        dix_portal_utf8(DevIdNew), <<\"<br>Local: \">>, dix_portal_utf8(DevLocNew),
+                        <<\"<br>SSID: \">>, dix_portal_utf8(SsidNew), <<\"<br>Servidor: \">>, dix_portal_utf8(SrvNew),
+                        <<\"<br>Corte: \">>, list_to_binary(integer_to_list(CorteVal)),
+                        <<\"s</p><p>Reiniciando...</p></body></html>\">>
+                    ]),
+                    {dix_portal_http_resp(<<\"text/html; charset=utf-8\">>, Html), true}
+            end;
         PEsquecer ->
-            dix_flash_write(dix_str('ssid'), dix_str('')),
-            dix_flash_write(dix_str('pass'), dix_str('')),
-            Html = <<\"<!doctype html><html><meta charset=utf-8><body style='font-family:sans-serif;background:#0f172a;color:#fff;padding:24px'><h2>Wi-Fi apagado!</h2><p>Reiniciando...</p></body></html>\">>,
-            {dix_portal_http_resp(<<\"text/html; charset=utf-8\">>, Html), true};
+            case dix_portal_check_pin(Qs) of
+                false -> dix_portal_403_resp();
+                true ->
+                    dix_flash_write(dix_str('ssid'), dix_str('')),
+                    dix_flash_write(dix_str('pass'), dix_str('')),
+                    Html = <<\"<!doctype html><html><meta charset=utf-8><body style='font-family:sans-serif;background:#0f172a;color:#fff;padding:24px'><h2>Wi-Fi apagado!</h2><p>Reiniciando...</p></body></html>\">>,
+                    {dix_portal_http_resp(<<\"text/html; charset=utf-8\">>, Html), true}
+            end;
         _ ->
             Ssid = dix_portal_utf8(dix_flash_read(dix_str('ssid'), dix_str(''))),
             Srv  = dix_portal_utf8(dix_flash_read(dix_str('server_url'), dix_str(''))),
@@ -1686,7 +1747,7 @@ dix_portal_dispatch_mcu(PathQ, Titulo) ->
                 <<\"'>Rede Wi-Fi (SSID)<input name=ssid value='\">>, Ssid,
                 <<\"' required>Senha Wi-Fi (vazio mantem)<input name=pass type=password>URL Servidor<input name=server_url value='\">>, Srv,
                 <<\"' required>Corte(s)<input name=tempo_corte type=number min=0 max=3600 value=\">>, Corte,
-                <<\"><button>Salvar e Reiniciar</button></form><div class=ir><b>Ar-Condicionado IR (TX:GP18 / RX:GP19)</b><br><small>ON: \">>, POn,
+                <<\">PIN Atual (se ativo)<input name=pin type=password>Novo PIN Portal (opcional)<input name=novo_pin type=password><button>Salvar e Reiniciar</button></form><div class=ir><b>Ar-Condicionado IR (TX:GP18 / RX:GP19)</b><br><small>ON: \">>, POn,
                 <<\" pulsos | OFF: \">>, POff,
                 <<\" pulsos (clique e aponte o controle em ate 8s)</small><form action=/ir/aprender_on><button class=g>Aprender LIGAR AC</button></form><form action=/ir/aprender_off><button class=g>Aprender DESLIGAR AC</button></form><form action=/ir/testar_on><button>Testar LIGAR AC</button></form><form action=/ir/testar_off><button>Testar DESLIGAR AC</button></form></div><form action=/esquecer><button class=d>Esquecer Wi-Fi</button></form></div></body></html>\">>
             ]),
