@@ -1,5 +1,6 @@
 -module(dix_sec_lint).
 -export([verificar/1, verificar/2, verificar_ast/2, garantir_pasta_security/1]).
+-compile({nowarn_unused_function, [contem_chamada/2]}).
 
 %% ============================================================================
 %% DIX SECURITY STATIC LINTER (AST) — GOVERNANCA POR PASTA SECURITY/ DO PROJETO
@@ -140,8 +141,8 @@ aplicar_chave_policy(_, _, Acc) -> Acc.
 %% ============================================================================
 verificar_ast(AST, Opts) ->
     Achados0 = inspecionar_lista_stmts(AST, script_global, false, Opts),
-    AchadosMcu = case maps:get(mcu, Opts, false) andalso maps:get(exigir_wdt, Opts, true) of
-        true -> checar_watchdog_mcu(AST);
+    AchadosMcu = case maps:get(mcu, Opts, false) of
+        true -> checar_float_mcu(AST);
         false -> []
     end,
     dedup_ordem(lists:flatten([Achados0, AchadosMcu])).
@@ -344,18 +345,21 @@ checar_chamada_sem_fallback(Nome, false, Ctx) ->
 checar_chamada_sem_fallback(_, true, _) ->
     [].
 
-%% SEC103: Alvo MCU com escrita em atuadores (digital_write) sem wdt_init
-checar_watchdog_mcu(AST) ->
-    TemAtuador = contem_chamada(AST, digital_write),
-    TemWdt     = contem_chamada(AST, wdt_init),
-    case TemAtuador andalso (not TemWdt) of
+%% MCU001: Alerta educativo quando ha literais float em alvo MCU (AtomVM v0.6.6)
+checar_float_mcu(AST) ->
+    case contem_float(AST) of
         true ->
-            [{warning, "SEC103", script_global,
-              "Firmware MCU aciona GPIOs (digital_write) sem Watchdog de Hardware (wdt_init).",
-              "Chame wdt_init(15000) no boot e wdt_feed() no loop principal para recuperacao automatica."}];
+            [{warning, "MCU001", script_global,
+              "Uso de ponto flutuante (float) detectado em alvo MCU (ESP32/Pico W).",
+              "Prefira aritmetica inteira (ex: mili-g, x10 ou x100) para maxima estabilidade na AtomVM v0.6.6."}];
         false ->
             []
     end.
+
+contem_float({float, _}) -> true;
+contem_float(L) when is_list(L) -> lists:any(fun contem_float/1, L);
+contem_float(T) when is_tuple(T) -> contem_float(tuple_to_list(T));
+contem_float(_) -> false.
 
 contem_chamada({call, Nome, _}, Alvo) when Nome == Alvo -> true;
 contem_chamada(T, Alvo) when is_tuple(T) ->

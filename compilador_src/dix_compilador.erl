@@ -144,6 +144,9 @@ extrair_opcoes_globais_cli([Flag | Resto]) when Flag == "--prod"; Flag == "-prod
 extrair_opcoes_globais_cli([Flag | Resto]) when Flag == "--no-sec-lint"; Flag == "-no-sec-lint" ->
     application:set_env(kernel, dix_sec_mode, off),
     extrair_opcoes_globais_cli(Resto);
+extrair_opcoes_globais_cli([Flag | Resto]) when Flag == "--no-wdt"; Flag == "-no-wdt" ->
+    application:set_env(kernel, dix_wdt_auto, false),
+    extrair_opcoes_globais_cli(Resto);
 extrair_opcoes_globais_cli([H | Resto]) ->
     [H | extrair_opcoes_globais_cli(Resto)].
 
@@ -1078,7 +1081,7 @@ resolver_caminho(NomeArquivo) ->
         filename:join("BIBLIOTECAS", CaminhoStr ++ ".dix"),
         filename:join(["BIBLIOTECAS", NomeUpper, NomeBase ++ ".dix"]),
         filename:join(["BIBLIOTECAS", NomeBase, NomeBase ++ ".dix"])
-    ],
+    ] ++ filelib:wildcard(filename:join(["BIBLIOTECAS", "*", NomeBase ++ ".dix"])),
     buscar_primeiro_arquivo(Candidatos, CaminhoStr).
 
 buscar_primeiro_arquivo([], Padrao) -> Padrao;
@@ -1129,9 +1132,13 @@ gerar_erlang(NomeModulo, ASTOriginal) ->
     
     limpar_vars_ssa(),
     TextoSpawnGvars = gerar_helpers_spawn_gvars(),
+    StartLine = case application:get_env(kernel, dix_wdt_auto) of
+        {ok, false} -> "start() -> main().\n\n";
+        _           -> "start() -> dix_wdt_auto_init(), main().\n\n"
+    end,
     TextoMain = [
         "%% Entrypoint AtomVM (Microcontroladores Raspberry Pi Pico W / ESP32 / STM32)\n",
-        "start() -> main().\n\n",
+        StartLine,
         "main() ->\n",
         [transpilar_node(S) || S <- Script],
         "    ok.\n\n",
@@ -1250,6 +1257,88 @@ dix_send(Dest, Msg) ->
         false -> ok
     end,
     Msg.
+
+dix_send_tag(Dest, Tag, Msg) ->
+    dix_send(Dest, {dix_id(dix_tag), dix_to_string(Tag), Msg}).
+
+dix_recv_tag(Tag, Timeout) ->
+    TagStr = dix_to_string(Tag),
+    To = if is_integer(Timeout), Timeout >= 0 -> Timeout; true -> 5000 end,
+    receive
+        {dix_tag, TagStr, Payload} -> Payload
+    after To ->
+        dix_str('timeout')
+    end.
+
+dix_spv(Fun, Args, MaxRestarts) ->
+    Lim = if is_integer(MaxRestarts), MaxRestarts >= 0 -> MaxRestarts; true -> 0 end,
+    Infinito = (Lim == 0),
+    erlang:spawn(fun() -> dix_sup_loop(Fun, Args, Lim, Infinito) end).
+
+dix_sup_loop(Fun, Args, Restantes, Infinito) ->
+    Pid = dix_spawn(Fun, Args),
+    Ref = erlang:monitor(process, Pid),
+    receive
+        {'DOWN', Ref, process, Pid, normal} -> ok;
+        {'DOWN', Ref, process, Pid, _Reason} ->
+            if
+                Infinito ->
+                    receive after 200 -> ok end,
+                    dix_sup_loop(Fun, Args, 0, true);
+                Restantes > 0 ->
+                    receive after 200 -> ok end,
+                    dix_sup_loop(Fun, Args, Restantes - 1, false);
+                true ->
+                    ok
+            end
+    end.
+
+dix_deep_sleep(Ms) ->
+    T = if is_integer(Ms), Ms >= 0 -> Ms; true -> 1000 end,
+    case dix_is_atomvm() of
+        true ->
+            catch esp:deep_sleep(T),
+            T;
+        false ->
+            io:format(\"[MCU SLEEP] Deep Sleep simulado (~p ms)~n\", [T]),
+            T
+    end.
+
+dix_wake_reason() ->
+    case dix_is_atomvm() of
+        true ->
+            case catch esp:reset_reason() of
+                R when is_atom(R) -> list_to_binary(atom_to_list(R));
+                _ -> dix_str('unknown')
+            end;
+        false ->
+            dix_str('desktop')
+    end.
+
+dix_assert_eq(A, B, Msg) ->
+    Ok = (A == B),
+    dix_reg_teste(Ok, Msg, A, B),
+    Ok.
+
+dix_assert_true(Cond, Msg) ->
+    Ok = (Cond == true),
+    dix_reg_teste(Ok, Msg, Cond, true),
+    Ok.
+
+dix_reg_teste(true, Msg, _A, _B) ->
+    N = case get(dix_test_pass) of undefined -> 0; V -> V end,
+    put(dix_test_pass, N + 1),
+    io:format(\"[PASS] ~s~n\", [dix_to_string(Msg)]);
+dix_reg_teste(false, Msg, A, B) ->
+    N = case get(dix_test_fail) of undefined -> 0; V -> V end,
+    put(dix_test_fail, N + 1),
+    io:format(\"[FAIL] ~s (obtido=~p esperado=~p)~n\", [dix_to_string(Msg), A, B]).
+
+dix_test_summary() ->
+    Pass = case get(dix_test_pass) of undefined -> 0; V1 -> V1 end,
+    Fail = case get(dix_test_fail) of undefined -> 0; V2 -> V2 end,
+    io:format(\"[TESTES DIX] Total: ~p | PASS: ~p | FAIL: ~p~n\", [Pass + Fail, Pass, Fail]),
+    Fail.
 
 dix_send_after(Ms, Dest, Msg) ->
     MsInt = round(Ms),
@@ -1869,15 +1958,38 @@ dix_hw_uptime(Unidade) ->
     end.
 
 dix_hw_wdt_feed_mcu() ->
-    case get(dix_wdt_hw_on) of
-        pico -> catch pico:wdt_feed();
-        esp  -> catch esp:wdt_feed();
-        true -> catch pico:wdt_feed();
-        _    -> ok
+    case get(dix_wdt_enabled) of
+        false -> ok;
+        _ ->
+            case get(dix_wdt_hw_on) of
+                pico -> catch pico:wdt_feed();
+                esp  -> catch esp:wdt_feed();
+                true -> catch pico:wdt_feed();
+                _    -> ok
+            end
     end.
 
+dix_wdt_auto_init() ->
+    dix_wdt_init(15000).
+
+dix_wdt_disable() ->
+    case get(dix_wdt_hw_on) of
+        pico -> catch pico:wdt_disable();
+        esp  -> catch esp:wdt_disable();
+        true -> catch pico:wdt_disable();
+        _    -> ok
+    end,
+    put(dix_wdt_hw_on, undefined),
+    put(dix_wdt_enabled, false),
+    put(dix_wdt_timeout, 0),
+    io:format(\"[WDT] Watchdog desativado pelo programador.~n\"),
+    0.
+
+dix_wdt_init(TimeoutMs) when is_integer(TimeoutMs), TimeoutMs =< 0 ->
+    dix_wdt_disable();
 dix_wdt_init(TimeoutMs) ->
-    Tm = if is_integer(TimeoutMs), TimeoutMs > 0 -> TimeoutMs; true -> 8000 end,
+    Tm = if is_integer(TimeoutMs), TimeoutMs > 0 -> TimeoutMs; true -> 15000 end,
+    put(dix_wdt_enabled, true),
     put(dix_wdt_timeout, Tm),
     put(dix_wdt_last, dix_now_ms()),
     case dix_is_atomvm() of
@@ -1901,15 +2013,23 @@ dix_wdt_init(TimeoutMs) ->
     Tm.
 
 dix_wdt_feed() ->
-    put(dix_wdt_last, dix_now_ms()),
-    dix_hw_wdt_feed_mcu(),
-    1.
+    case get(dix_wdt_enabled) of
+        false -> 0;
+        _ ->
+            put(dix_wdt_last, dix_now_ms()),
+            dix_hw_wdt_feed_mcu(),
+            1
+    end.
 
 dix_wdt_ok() ->
-    Agora = dix_now_ms(),
-    Tm = case get(dix_wdt_timeout) of undefined -> 5000; T -> T end,
-    Last = case get(dix_wdt_last) of undefined -> Agora; L -> L end,
-    if (Agora - Last) =< Tm -> 1; true -> 0 end.
+    case get(dix_wdt_enabled) of
+        false -> 0;
+        _ ->
+            Agora = dix_now_ms(),
+            Tm = case get(dix_wdt_timeout) of undefined -> 15000; T -> T end,
+            Last = case get(dix_wdt_last) of undefined -> Agora; L -> L end,
+            if (Agora - Last) =< Tm -> 1; true -> 0 end
+    end.
 
 dix_nvs_encode_mcu(V) when is_integer(V) ->
     list_to_binary([73, 58 | integer_to_list(V)]);
@@ -2296,6 +2416,10 @@ dix_recv(Timeout) ->
         dix_str('timeout')
     end.
 
+dix_list_nth(Bin, Idx) when is_binary(Bin) ->
+    Tam = byte_size(Bin),
+    Pos = if Idx < 0 -> Tam + Idx; true -> Idx end,
+    binary:at(Bin, Pos);
 dix_list_nth(Lista, Idx) ->
     Tam = length(Lista),
     Pos = if Idx < 0 -> Tam + Idx + 1; true -> Idx + 1 end,
@@ -2519,8 +2643,119 @@ dix_pin_toggle(Pino) ->
 dix_pin_debounce(Pino) ->
     dix_pin_debounce(Pino, 20).
 
-dix_pin_debounce(Pino, _TempoMs) ->
-    dix_pin_read(Pino).
+dix_pin_debounce(Pino, TempoMs) ->
+    Deb = if is_integer(TempoMs), TempoMs > 0 -> TempoMs; true -> 20 end,
+    Raw = dix_pin_read(Pino),
+    Agora = dix_now_ms(),
+    Chave = {dix_id(dix_pdeb), Pino},
+    case get(Chave) of
+        undefined ->
+            put(Chave, {Raw, Raw, Agora}),
+            Raw;
+        {Estavel, RawLast, Since} ->
+            if
+                Raw =/= RawLast ->
+                    put(Chave, {Estavel, Raw, Agora}),
+                    Estavel;
+                Raw =/= Estavel, (Agora - Since) >= Deb ->
+                    put(Chave, {Raw, Raw, Agora}),
+                    Raw;
+                true ->
+                    Estavel
+            end
+    end.
+
+dix_btn_init(Pino) ->
+    dix_btn_init(Pino, dix_str('pull_up'), 40).
+
+dix_btn_init(Pino, Modo) ->
+    dix_btn_init(Pino, Modo, 40).
+
+dix_btn_init(Pino, Modo, DebMs) ->
+    M = dix_to_atom(Modo),
+    {PullStr, ActiveLow} = case M of
+        pull_down  -> {dix_str('pull_down'), false};
+        pulldown   -> {dix_str('pull_down'), false};
+        ativo_alto -> {dix_str('pull_down'), false};
+        _          -> {dix_str('pull_up'), true}
+    end,
+    dix_pin_mode(Pino, dix_str('entrada'), PullStr),
+    Deb = if is_integer(DebMs), DebMs >= 0 -> DebMs; true -> 40 end,
+    RawInt = dix_pin_read(Pino),
+    RawBool = if ActiveLow -> RawInt == 0; true -> RawInt =/= 0 end,
+    Agora = dix_now_ms(),
+    put({dix_id(dix_btn), Pino}, {ActiveLow, Deb, 800, 350, RawBool, RawBool, Agora, 0, false, 0}),
+    1.
+
+dix_btn_step(Pino) ->
+    Chave = {dix_id(dix_btn), Pino},
+    case get(Chave) of
+        undefined ->
+            dix_btn_init(Pino),
+            dix_btn_step(Pino);
+        {ActiveLow, Deb, LongMs, DblMs, Stable, RawLast, RawSince, PressMs, LongFired, LastClickMs} ->
+            Agora = dix_now_ms(),
+            RawInt = dix_pin_read(Pino),
+            Raw = if ActiveLow -> RawInt == 0; true -> RawInt =/= 0 end,
+            if
+                Raw =/= RawLast ->
+                    {Ev, NFired} = if
+                        Stable == true, LongFired == false, PressMs > 0, (Agora - PressMs) >= LongMs ->
+                            {dix_str('segurado'), true};
+                        true ->
+                            {dix_str('nenhum'), LongFired}
+                    end,
+                    put(Chave, {ActiveLow, Deb, LongMs, DblMs, Stable, Raw, Agora, PressMs, NFired, LastClickMs}),
+                    Held = if Stable == true, PressMs > 0 -> Agora - PressMs; true -> 0 end,
+                    {Ev, Stable, Held};
+                Raw =/= Stable, (Agora - RawSince) >= Deb ->
+                    case Raw of
+                        true ->
+                            {Ev, NLc} = if
+                                LastClickMs > 0, (Agora - LastClickMs) =< DblMs ->
+                                    {dix_str('duplo_clique'), 0};
+                                true ->
+                                    {dix_str('pressionado'), LastClickMs}
+                            end,
+                            put(Chave, {ActiveLow, Deb, LongMs, DblMs, true, true, RawSince, Agora, false, NLc}),
+                            {Ev, true, 0};
+                        false ->
+                            NLc = if LongFired == false -> Agora; true -> 0 end,
+                            put(Chave, {ActiveLow, Deb, LongMs, DblMs, false, false, RawSince, 0, false, NLc}),
+                            {dix_str('solto'), false, 0}
+                    end;
+                true ->
+                    {Ev, NFired} = if
+                        Stable == true, LongFired == false, PressMs > 0, (Agora - PressMs) >= LongMs ->
+                            {dix_str('segurado'), true};
+                        true ->
+                            {dix_str('nenhum'), LongFired}
+                    end,
+                    put(Chave, {ActiveLow, Deb, LongMs, DblMs, Stable, RawLast, RawSince, PressMs, NFired, LastClickMs}),
+                    Held = if Stable == true, PressMs > 0 -> Agora - PressMs; true -> 0 end,
+                    {Ev, Stable, Held}
+            end
+    end.
+
+dix_btn_event(Pino) ->
+    {Ev, _Est, _Held} = dix_btn_step(Pino),
+    Ev.
+
+dix_btn_read(Pino) ->
+    {_Ev, Est, _Held} = dix_btn_step(Pino),
+    Est.
+
+dix_btn_pressed(Pino) ->
+    {Ev, _Est, _Held} = dix_btn_step(Pino),
+    Ev == dix_str('pressionado') orelse Ev == dix_str('duplo_clique').
+
+dix_btn_released(Pino) ->
+    {Ev, _Est, _Held} = dix_btn_step(Pino),
+    Ev == dix_str('solto').
+
+dix_btn_held_ms(Pino) ->
+    {_Ev, _Est, Held} = dix_btn_step(Pino),
+    Held.
 
 dix_pin_edge(Pino) ->
     dix_pin_edge(Pino, 'subida').
@@ -3033,8 +3268,13 @@ dix_uart_init(Porta, Tx, Rx, Baud) ->
     put({dix_id(pico_uart_cfg), Porta}, {Tx, Rx, Baud}),
     case dix_is_atomvm() of
         true ->
+            UartNome = case Porta of
+                1 -> dix_str('UART1');
+                2 -> dix_str('UART2');
+                _ -> dix_str('UART0')
+            end,
             Cfg = [{dix_id(tx), Tx}, {dix_id(rx), Rx}, {dix_id(speed), Baud}],
-            case catch uart:open(dix_str('UART0'), Cfg) of
+            case catch uart:open(UartNome, Cfg) of
                 {ok, H} -> put({dix_id(pico_uart_handle), Porta}, H);
                 H when is_port(H); is_pid(H) -> put({dix_id(pico_uart_handle), Porta}, H);
                 _ -> ok
@@ -4161,6 +4401,10 @@ dix_make_map([_], Acc) -> Acc.
 dix_recv(Timeout) -> receive Msg -> Msg after Timeout -> <<\"timeout\">> end.
 
 %% Busca por Indice (Positivo e Negativo) e Fatiamento (Slice) na VM BEAM
+dix_list_nth(Bin, Idx) when is_binary(Bin) ->
+    Tam = byte_size(Bin),
+    Pos = if Idx < 0 -> Tam + Idx; true -> Idx end,
+    binary:at(Bin, Pos);
 dix_list_nth(Lista, Idx) ->
     Tam = length(Lista),
     Pos = if Idx < 0 -> Tam + Idx + 1; true -> Idx + 1 end,
@@ -5385,6 +5629,74 @@ dix_send_remote(NoRemoto, ProcNome, Msg) ->
     {list_to_atom(dix_to_string(ProcNome)), list_to_atom(dix_to_string(NoRemoto))} ! Msg,
     Msg.
 
+dix_send_tag(Dest, Tag, Msg) ->
+    dix_send(Dest, {dix_tag, dix_to_string(Tag), Msg}).
+
+dix_recv_tag(Tag, Timeout) ->
+    TagStr = dix_to_string(Tag),
+    To = if is_integer(Timeout), Timeout >= 0 -> Timeout; true -> 5000 end,
+    receive
+        {dix_tag, TagStr, Payload} -> Payload
+    after To ->
+        <<\"timeout\">>
+    end.
+
+dix_spv(Fun, Args, MaxRestarts) ->
+    Lim = if is_integer(MaxRestarts), MaxRestarts >= 0 -> MaxRestarts; true -> 0 end,
+    Infinito = (Lim == 0),
+    erlang:spawn(fun() -> dix_sup_loop(Fun, Args, Lim, Infinito) end).
+
+dix_sup_loop(Fun, Args, Restantes, Infinito) ->
+    Pid = dix_spawn(Fun, Args),
+    Ref = erlang:monitor(process, Pid),
+    receive
+        {'DOWN', Ref, process, Pid, normal} -> ok;
+        {'DOWN', Ref, process, Pid, _Reason} ->
+            if
+                Infinito ->
+                    receive after 200 -> ok end,
+                    dix_sup_loop(Fun, Args, 0, true);
+                Restantes > 0 ->
+                    receive after 200 -> ok end,
+                    dix_sup_loop(Fun, Args, Restantes - 1, false);
+                true ->
+                    ok
+            end
+    end.
+
+dix_deep_sleep(Ms) ->
+    T = if is_integer(Ms), Ms >= 0 -> Ms; true -> 1000 end,
+    io:format(\"   [~s SLEEP] Deep Sleep simulado por ~p ms~n\", [dix_tag_hw(), T]),
+    T.
+
+dix_wake_reason() ->
+    <<\"desktop\">>.
+
+dix_assert_eq(A, B, Msg) ->
+    Ok = (A == B),
+    dix_reg_teste(Ok, Msg, A, B),
+    Ok.
+
+dix_assert_true(Cond, Msg) ->
+    Ok = (Cond == true),
+    dix_reg_teste(Ok, Msg, Cond, true),
+    Ok.
+
+dix_reg_teste(true, Msg, _A, _B) ->
+    N = case get(dix_test_pass) of undefined -> 0; V -> V end,
+    put(dix_test_pass, N + 1),
+    io:format(\"[PASS] ~s~n\", [dix_to_string(Msg)]);
+dix_reg_teste(false, Msg, A, B) ->
+    N = case get(dix_test_fail) of undefined -> 0; V -> V end,
+    put(dix_test_fail, N + 1),
+    io:format(\"[FAIL] ~s (obtido=~p esperado=~p)~n\", [dix_to_string(Msg), A, B]).
+
+dix_test_summary() ->
+    Pass = case get(dix_test_pass) of undefined -> 0; V1 -> V1 end,
+    Fail = case get(dix_test_fail) of undefined -> 0; V2 -> V2 end,
+    io:format(\"[TESTES DIX] Total: ~p | PASS: ~p | FAIL: ~p~n\", [Pass + Fail, Pass, Fail]),
+    Fail.
+
 dix_wifi_rssi() -> -52.
 
 dix_wifi_mac() -> <<\"28:CD:C1:00:12:34\">>.
@@ -5562,23 +5874,49 @@ dix_hw_uptime(Unidade) ->
         _       -> Diff
     end.
 
+dix_hw_wdt_feed_mcu() ->
+    ok.
+
+dix_wdt_auto_init() ->
+    put(dix_wdt_enabled, true),
+    put(dix_wdt_timeout, 15000),
+    put(dix_wdt_last, erlang:system_time(millisecond)),
+    15000.
+
+dix_wdt_disable() ->
+    put(dix_wdt_enabled, false),
+    put(dix_wdt_timeout, 0),
+    io:format(\"   [~s WDT ] Watchdog desativado pelo programador.~n\", [dix_tag_hw()]),
+    0.
+
+dix_wdt_init(TimeoutMs) when is_integer(TimeoutMs), TimeoutMs =< 0 ->
+    dix_wdt_disable();
 dix_wdt_init(TimeoutMs) ->
-    Tm = if is_integer(TimeoutMs), TimeoutMs > 0 -> TimeoutMs; true -> 5000 end,
+    Tm = if is_integer(TimeoutMs), TimeoutMs > 0 -> TimeoutMs; true -> 15000 end,
     Agora = erlang:system_time(millisecond),
+    put(dix_wdt_enabled, true),
     put(dix_wdt_timeout, Tm),
     put(dix_wdt_last, Agora),
     io:format(\"   [~s WDT ] Watchdog Supervisor ativado (Timeout: ~p ms)~n\", [dix_tag_hw(), Tm]),
     Tm.
 
 dix_wdt_feed() ->
-    put(dix_wdt_last, erlang:system_time(millisecond)),
-    1.
+    case get(dix_wdt_enabled) of
+        false -> 0;
+        _ ->
+            put(dix_wdt_last, erlang:system_time(millisecond)),
+            1
+    end.
 
 dix_wdt_ok() ->
-    Agora = erlang:system_time(millisecond),
-    Tm = case get(dix_wdt_timeout) of undefined -> 5000; T -> T end,
-    Last = case get(dix_wdt_last) of undefined -> Agora; L -> L end,
-    if (Agora - Last) =< Tm -> 1; true -> 0 end.
+    case get(dix_wdt_enabled) of
+        false -> 0;
+        _ ->
+            Agora = erlang:system_time(millisecond),
+            Tm = case get(dix_wdt_timeout) of undefined -> 15000; T -> T end,
+            Last = case get(dix_wdt_last) of undefined -> Agora; L -> L end,
+            if (Agora - Last) =< Tm -> 1; true -> 0 end
+    end.
 
 dix_load_flash_map() ->
     case get(dix_flash_nvs_map) of
@@ -5634,8 +5972,117 @@ dix_pin_toggle(Pino) ->
 dix_pin_debounce(Pino) ->
     dix_pin_debounce(Pino, 20).
 
-dix_pin_debounce(Pino, _TempoMs) ->
-    dix_pin_read(Pino).
+dix_pin_debounce(Pino, TempoMs) ->
+    Deb = if is_integer(TempoMs), TempoMs > 0 -> TempoMs; true -> 20 end,
+    Raw = dix_pin_read(Pino),
+    Agora = erlang:system_time(millisecond),
+    case get({dix_pdeb, Pino}) of
+        undefined ->
+            put({dix_pdeb, Pino}, {Raw, Raw, Agora}),
+            Raw;
+        {Estavel, RawLast, Since} ->
+            if
+                Raw =/= RawLast ->
+                    put({dix_pdeb, Pino}, {Estavel, Raw, Agora}),
+                    Estavel;
+                Raw =/= Estavel, (Agora - Since) >= Deb ->
+                    put({dix_pdeb, Pino}, {Raw, Raw, Agora}),
+                    Raw;
+                true ->
+                    Estavel
+            end
+    end.
+
+dix_btn_init(Pino) ->
+    dix_btn_init(Pino, <<\"pull_up\">>, 40).
+
+dix_btn_init(Pino, Modo) ->
+    dix_btn_init(Pino, Modo, 40).
+
+dix_btn_init(Pino, Modo, DebMs) ->
+    ModoLow = string:lowercase(dix_to_string(Modo)),
+    {PullStr, ActiveLow} = case ModoLow of
+        \"pull_down\"  -> {<<\"pull_down\">>, false};
+        \"pulldown\"   -> {<<\"pull_down\">>, false};
+        \"ativo_alto\" -> {<<\"pull_down\">>, false};
+        _            -> {<<\"pull_up\">>, true}
+    end,
+    dix_pin_mode(Pino, <<\"entrada\">>, PullStr),
+    Deb = if is_integer(DebMs), DebMs >= 0 -> DebMs; true -> 40 end,
+    RawInt = dix_pin_read(Pino),
+    RawBool = if ActiveLow -> RawInt == 0; true -> RawInt =/= 0 end,
+    Agora = erlang:system_time(millisecond),
+    put({dix_btn, Pino}, {ActiveLow, Deb, 800, 350, RawBool, RawBool, Agora, 0, false, 0}),
+    1.
+
+dix_btn_step(Pino) ->
+    case get({dix_btn, Pino}) of
+        undefined ->
+            dix_btn_init(Pino),
+            dix_btn_step(Pino);
+        {ActiveLow, Deb, LongMs, DblMs, Stable, RawLast, RawSince, PressMs, LongFired, LastClickMs} ->
+            Agora = erlang:system_time(millisecond),
+            RawInt = dix_pin_read(Pino),
+            Raw = if ActiveLow -> RawInt == 0; true -> RawInt =/= 0 end,
+            if
+                Raw =/= RawLast ->
+                    {Ev, NFired} = if
+                        Stable == true, LongFired == false, PressMs > 0, (Agora - PressMs) >= LongMs ->
+                            {<<\"segurado\">>, true};
+                        true ->
+                            {<<\"nenhum\">>, LongFired}
+                    end,
+                    put({dix_btn, Pino}, {ActiveLow, Deb, LongMs, DblMs, Stable, Raw, Agora, PressMs, NFired, LastClickMs}),
+                    Held = if Stable == true, PressMs > 0 -> Agora - PressMs; true -> 0 end,
+                    {Ev, Stable, Held};
+                Raw =/= Stable, (Agora - RawSince) >= Deb ->
+                    case Raw of
+                        true ->
+                            {Ev, NLc} = if
+                                LastClickMs > 0, (Agora - LastClickMs) =< DblMs ->
+                                    {<<\"duplo_clique\">>, 0};
+                                true ->
+                                    {<<\"pressionado\">>, LastClickMs}
+                            end,
+                            put({dix_btn, Pino}, {ActiveLow, Deb, LongMs, DblMs, true, true, RawSince, Agora, false, NLc}),
+                            {Ev, true, 0};
+                        false ->
+                            NLc = if LongFired == false -> Agora; true -> 0 end,
+                            put({dix_btn, Pino}, {ActiveLow, Deb, LongMs, DblMs, false, false, RawSince, 0, false, NLc}),
+                            {<<\"solto\">>, false, 0}
+                    end;
+                true ->
+                    {Ev, NFired} = if
+                        Stable == true, LongFired == false, PressMs > 0, (Agora - PressMs) >= LongMs ->
+                            {<<\"segurado\">>, true};
+                        true ->
+                            {<<\"nenhum\">>, LongFired}
+                    end,
+                    put({dix_btn, Pino}, {ActiveLow, Deb, LongMs, DblMs, Stable, RawLast, RawSince, PressMs, NFired, LastClickMs}),
+                    Held = if Stable == true, PressMs > 0 -> Agora - PressMs; true -> 0 end,
+                    {Ev, Stable, Held}
+            end
+    end.
+
+dix_btn_event(Pino) ->
+    {Ev, _Est, _Held} = dix_btn_step(Pino),
+    Ev.
+
+dix_btn_read(Pino) ->
+    {_Ev, Est, _Held} = dix_btn_step(Pino),
+    Est.
+
+dix_btn_pressed(Pino) ->
+    {Ev, _Est, _Held} = dix_btn_step(Pino),
+    Ev == <<\"pressionado\">> orelse Ev == <<\"duplo_clique\">>.
+
+dix_btn_released(Pino) ->
+    {Ev, _Est, _Held} = dix_btn_step(Pino),
+    Ev == <<\"solto\">>.
+
+dix_btn_held_ms(Pino) ->
+    {_Ev, _Est, Held} = dix_btn_step(Pino),
+    Held.
 
 dix_pin_edge(Pino) ->
     dix_pin_edge(Pino, <<\"subida\">>).
@@ -6612,6 +7059,8 @@ traduzir_expr({call, Nome, []}) when Nome == sys_reboot; Nome == hw_reboot; Nome
     "dix_sys_reboot()";
 traduzir_expr({call, Nome, [TimeoutMs]}) when Nome == wdt_init; Nome == iniciar_watchdog ->
     io_lib:format("dix_wdt_init(~s)", [traduzir_expr(TimeoutMs)]);
+traduzir_expr({call, Nome, []}) when Nome == wdt_disable; Nome == desligar_watchdog ->
+    "dix_wdt_disable()";
 traduzir_expr({call, Nome, []}) when Nome == wdt_feed; Nome == alimentar_watchdog ->
     "dix_wdt_feed()";
 traduzir_expr({call, Nome, []}) when Nome == wdt_ok; Nome == status_watchdog ->
@@ -6747,6 +7196,35 @@ traduzir_expr({call, Nome, Args}) when Nome == map; Nome == mapa ->
         false -> string:join([lists:flatten(traduzir_expr(A)) || A <- Args], ", ")
     end,
     io_lib:format("dix_make_map([~s])", [Itens]);
+traduzir_expr({call, spv, [FuncAst | RestoArgs]}) ->
+    {NomeFunc, ArgsExpr, MaxExpr} = case {FuncAst, RestoArgs} of
+        {{call, NF, CallArgs}, []} -> {NF, CallArgs, {int, 0}};
+        {{call, NF, CallArgs}, [ME | _]} -> {NF, CallArgs, ME};
+        {{var, NF}, []} -> {NF, [], {int, 0}};
+        {{var, NF}, [ME | _]} -> {NF, [], ME}
+    end,
+    ArgsErlang = string:join([traduzir_expr(A) || A <- ArgsExpr], ", "),
+    io_lib:format("dix_spv('~s', [~s], ~s)", [NomeFunc, ArgsErlang, traduzir_expr(MaxExpr)]);
+traduzir_expr({call, Nome, [Dest, Tag, Msg]}) when Nome == send_tag; Nome == enviar_tag ->
+    io_lib:format("dix_send_tag(~s, ~s, ~s)", [traduzir_expr(Dest), traduzir_expr(Tag), traduzir_expr(Msg)]);
+traduzir_expr({call, Nome, [Tag]}) when Nome == recv_tag; Nome == receber_tag ->
+    io_lib:format("dix_recv_tag(~s, 5000)", [traduzir_expr(Tag)]);
+traduzir_expr({call, Nome, [Tag, To]}) when Nome == recv_tag; Nome == receber_tag ->
+    io_lib:format("dix_recv_tag(~s, ~s)", [traduzir_expr(Tag), traduzir_expr(To)]);
+traduzir_expr({call, Nome, [Ms]}) when Nome == deep_sleep; Nome == sono_profundo ->
+    io_lib:format("dix_deep_sleep(~s)", [traduzir_expr(Ms)]);
+traduzir_expr({call, Nome, []}) when Nome == wake_reason; Nome == motivo_acordar ->
+    "dix_wake_reason()";
+traduzir_expr({call, Nome, [A, B]}) when Nome == assert_eq; Nome == afirmar_igual ->
+    io_lib:format("dix_assert_eq(~s, ~s, <<\"assert_eq\">>)", [traduzir_expr(A), traduzir_expr(B)]);
+traduzir_expr({call, Nome, [A, B, M]}) when Nome == assert_eq; Nome == afirmar_igual ->
+    io_lib:format("dix_assert_eq(~s, ~s, ~s)", [traduzir_expr(A), traduzir_expr(B), traduzir_expr(M)]);
+traduzir_expr({call, Nome, [C]}) when Nome == assert_true; Nome == afirmar_verdade ->
+    io_lib:format("dix_assert_true(~s, <<\"assert_true\">>)", [traduzir_expr(C)]);
+traduzir_expr({call, Nome, [C, M]}) when Nome == assert_true; Nome == afirmar_verdade ->
+    io_lib:format("dix_assert_true(~s, ~s)", [traduzir_expr(C), traduzir_expr(M)]);
+traduzir_expr({call, Nome, []}) when Nome == test_summary; Nome == resumo_testes ->
+    "dix_test_summary()";
 traduzir_expr({call, NomeSpawn, [FuncAst | RestoArgs]}) when NomeSpawn == spawn; NomeSpawn == paralelo ->
     {NomeFunc, ArgsExpr} = case FuncAst of
         {var, NF} -> {NF, RestoArgs};
@@ -6851,6 +7329,22 @@ traduzir_expr({call, Nome, [Pino]}) when Nome == pin_edge; Nome == borda_pino ->
     io_lib:format("dix_pin_edge(~s)", [traduzir_expr(Pino)]);
 traduzir_expr({call, Nome, [Pino, Borda]}) when Nome == pin_edge; Nome == borda_pino ->
     io_lib:format("dix_pin_edge(~s, ~s)", [traduzir_expr(Pino), traduzir_expr(Borda)]);
+traduzir_expr({call, Nome, [Pino]}) when Nome == btn_init; Nome == iniciar_botao ->
+    io_lib:format("dix_btn_init(~s)", [traduzir_expr(Pino)]);
+traduzir_expr({call, Nome, [Pino, Modo]}) when Nome == btn_init; Nome == iniciar_botao ->
+    io_lib:format("dix_btn_init(~s, ~s)", [traduzir_expr(Pino), traduzir_expr(Modo)]);
+traduzir_expr({call, Nome, [Pino, Modo, DebMs]}) when Nome == btn_init; Nome == iniciar_botao ->
+    io_lib:format("dix_btn_init(~s, ~s, ~s)", [traduzir_expr(Pino), traduzir_expr(Modo), traduzir_expr(DebMs)]);
+traduzir_expr({call, Nome, [Pino]}) when Nome == btn_read; Nome == ler_botao ->
+    io_lib:format("dix_btn_read(~s)", [traduzir_expr(Pino)]);
+traduzir_expr({call, Nome, [Pino]}) when Nome == btn_event; Nome == evento_botao ->
+    io_lib:format("dix_btn_event(~s)", [traduzir_expr(Pino)]);
+traduzir_expr({call, Nome, [Pino]}) when Nome == btn_pressed; Nome == botao_pressionado ->
+    io_lib:format("dix_btn_pressed(~s)", [traduzir_expr(Pino)]);
+traduzir_expr({call, Nome, [Pino]}) when Nome == btn_released; Nome == botao_solto ->
+    io_lib:format("dix_btn_released(~s)", [traduzir_expr(Pino)]);
+traduzir_expr({call, Nome, [Pino]}) when Nome == btn_held_ms; Nome == tempo_botao ->
+    io_lib:format("dix_btn_held_ms(~s)", [traduzir_expr(Pino)]);
 traduzir_expr({call, Nome, [Pino, Us]}) when Nome == pulse_sim; Nome == simular_pulso ->
     io_lib:format("dix_pulse_sim(~s, ~s)", [traduzir_expr(Pino), traduzir_expr(Us)]);
 traduzir_expr({call, Nome, [Pino, Nivel]}) when Nome == pulse_in; Nome == medir_pulso ->

@@ -1092,8 +1092,8 @@ digital_write(PINO_BUZZER, 0)
 // Registra processo principal de tempo real ("ctrl") ANTES de iniciar os workers
 register("ctrl", self_pid())
 
-// Inicia processo paralelo do LED D23 (piscando 500ms ate confirmar conexao com servidor)
-&proc_led_rede(1)
+// Inicia processo paralelo supervisionado do LED D23 (reinicio infinito: max = 0)
+spv(proc_led_rede(1), 0)
 
 // Garante valores padrao na NVS na primeira inicializacao (para ja aparecerem no Portal)
 inicializar_nvs_padrao() = {
@@ -1184,11 +1184,12 @@ proc_rede(server_url, ssid, senha, dev_id, ap_boot) = {
 
 portal_boot = portal_ativo_no_boot(cfg_ssid)
 
-// Lanca o processo paralelo de rede (&proc_rede) em background!
+// Lanca o processo paralelo de rede supervisionado (spv com max = 0, reinicio infinito)!
 // O leitor RFID ja entra em operacao IMEDIATAMENTE, sem esperar o Wi-Fi conectar.
-&proc_rede(cfg_server_url, cfg_ssid, cfg_pass, cfg_device_id, portal_boot)
+// Se proc_rede sofrer qualquer falha inesperada, o spv reinicia em 200ms sem parar o RFID.
+spv(proc_rede(cfg_server_url, cfg_ssid, cfg_pass, cfg_device_id, portal_boot), 0)
 
-out("[PRONTO] Modo TOGGLE paralelo ativo: RFID em tempo real + Rede em processo separado.")
+out("[PRONTO] Modo TOGGLE paralelo ativo: RFID em tempo real + Rede/LED supervisionados (spv).")
 t0 = time_ms()
 estado_inicial = EstadoSentry(0, 0, portal_boot, "", 0, 0, 0, 0, "", 0, t0, 0, 1, 1, t0)
 loop_sentry(leitor_rfid, estado_inicial, 0, 0)

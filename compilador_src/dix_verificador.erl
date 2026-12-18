@@ -169,6 +169,10 @@ unificar(T1Raw, T2Raw, ContextoMsg) ->
         {map_or_str, string} -> string;
         {{map, _, _} = M, map_or_str} -> M;
         {string, map_or_str} -> string;
+        {string, {list, int}} -> string;
+        {{list, int}, string} -> string;
+        {string, {list, {tvar, Id}}} -> vincular_tvar(Id, int), string;
+        {{list, {tvar, Id}}, string} -> vincular_tvar(Id, int), string;
         {{list, A}, {list, B}} ->
             {list, unificar(A, B, ContextoMsg)};
         {{map, K1, V1}, {map, K2, V2}} ->
@@ -289,7 +293,7 @@ resolver_caminho_verif(CaminhoMod) ->
         filename:join("BIBLIOTECAS", CaminhoStr ++ ".dix"),
         filename:join(["BIBLIOTECAS", NomeUpper, NomeBase ++ ".dix"]),
         filename:join(["BIBLIOTECAS", NomeBase, NomeBase ++ ".dix"])
-    ],
+    ] ++ filelib:wildcard(filename:join(["BIBLIOTECAS", "*", NomeBase ++ ".dix"])),
     buscar_arq(Candidatos, CaminhoStr).
 
 buscar_arq([], Padrao) -> Padrao;
@@ -674,12 +678,17 @@ inferir_expr({list_cons, HeadExpr, TailExpr}, Env) ->
     {list, resolver(TH)};
 
 inferir_expr({list_index, TargetExpr, IndexExpr}, Env) ->
-    TTarget = inferir_expr(TargetExpr, Env),
+    TTarget = resolver(inferir_expr(TargetExpr, Env)),
     TIdx = inferir_expr(IndexExpr, Env),
     _ = exigir_tipo(int, TIdx, "indice de lista [...]"),
-    ElemT = novo_tvar(),
-    _ = exigir_tipo({list, ElemT}, TTarget, "acesso por indice [...]"),
-    resolver(ElemT);
+    case TTarget of
+        string ->
+            int;
+        _ ->
+            ElemT = novo_tvar(),
+            _ = exigir_tipo({list, ElemT}, TTarget, "acesso por indice [...]"),
+            resolver(ElemT)
+    end;
 
 inferir_expr({list_slice, TargetExpr, StartSpec, EndSpec}, Env) ->
     TTarget = inferir_expr(TargetExpr, Env),
@@ -1120,7 +1129,7 @@ assinatura_nativa(Nome, [Hex]) when Nome == hex_bytes -> checar_args(Nome, [stri
 
 %% Watchdog & Flash NVS
 assinatura_nativa(Nome, [T]) when Nome == wdt_init; Nome == iniciar_watchdog -> checar_args(Nome, [int], [T], int);
-assinatura_nativa(Nome, []) when Nome == wdt_feed; Nome == alimentar_watchdog; Nome == wdt_ok; Nome == status_watchdog -> {nativa, int};
+assinatura_nativa(Nome, []) when Nome == wdt_feed; Nome == alimentar_watchdog; Nome == wdt_ok; Nome == status_watchdog; Nome == wdt_disable; Nome == desligar_watchdog -> {nativa, int};
 assinatura_nativa(Nome, [K, V]) when Nome == flash_write; Nome == kv_set; Nome == escrever_flash ->
     checar_args(Nome, [string, any], [K, V], V);
 assinatura_nativa(Nome, [K, Padrao]) when Nome == flash_read; Nome == kv_get; Nome == ler_flash ->
@@ -1141,6 +1150,41 @@ assinatura_nativa(Nome, [P]) when Nome == pin_read; Nome == ler_pino; Nome == di
     checar_args(Nome, [int], [P], int);
 assinatura_nativa(Nome, [P, Ms]) when Nome == pin_debounce; Nome == debounce_pino -> checar_args(Nome, [int, int], [P, Ms], int);
 assinatura_nativa(Nome, [P, B]) when Nome == pin_edge; Nome == borda_pino -> checar_args(Nome, [int, string], [P, B], int);
+%% Botao Nativo (anti-bounce, anti-ruido, borda, long-press e duplo clique)
+assinatura_nativa(Nome, [P]) when Nome == btn_init; Nome == iniciar_botao -> checar_args(Nome, [int], [P], int);
+assinatura_nativa(Nome, [P, M]) when Nome == btn_init; Nome == iniciar_botao -> checar_args(Nome, [int, string], [P, M], int);
+assinatura_nativa(Nome, [P, M, D]) when Nome == btn_init; Nome == iniciar_botao -> checar_args(Nome, [int, string, int], [P, M, D], int);
+assinatura_nativa(Nome, [P]) when Nome == btn_read; Nome == ler_botao;
+                                  Nome == btn_pressed; Nome == botao_pressionado;
+                                  Nome == btn_released; Nome == botao_solto ->
+    checar_args(Nome, [int], [P], bool);
+assinatura_nativa(Nome, [P]) when Nome == btn_event; Nome == evento_botao -> checar_args(Nome, [int], [P], string);
+assinatura_nativa(Nome, [P]) when Nome == btn_held_ms; Nome == tempo_botao -> checar_args(Nome, [int], [P], int);
+%% Concorrencia avancada, Deep Sleep e Testes Unitarios (v0.2.0)
+assinatura_nativa(spv, [F]) ->
+    checar_args(spv, [any], [F], pid);
+assinatura_nativa(spv, [F, M]) ->
+    checar_args(spv, [any, int], [F, M], pid);
+assinatura_nativa(Nome, [Dest, Tag, Msg]) when Nome == send_tag; Nome == enviar_tag ->
+    checar_args(Nome, [any, string, any], [Dest, Tag, Msg], any);
+assinatura_nativa(Nome, [Tag]) when Nome == recv_tag; Nome == receber_tag ->
+    checar_args(Nome, [string], [Tag], any);
+assinatura_nativa(Nome, [Tag, To]) when Nome == recv_tag; Nome == receber_tag ->
+    checar_args(Nome, [string, int], [Tag, To], any);
+assinatura_nativa(Nome, [Ms]) when Nome == deep_sleep; Nome == sono_profundo ->
+    checar_args(Nome, [int], [Ms], int);
+assinatura_nativa(Nome, []) when Nome == wake_reason; Nome == motivo_acordar ->
+    {nativa, string};
+assinatura_nativa(Nome, [A, B]) when Nome == assert_eq; Nome == afirmar_igual ->
+    checar_args(Nome, [any, any], [A, B], bool);
+assinatura_nativa(Nome, [A, B, M]) when Nome == assert_eq; Nome == afirmar_igual ->
+    checar_args(Nome, [any, any, string], [A, B, M], bool);
+assinatura_nativa(Nome, [C]) when Nome == assert_true; Nome == afirmar_verdade ->
+    checar_args(Nome, [bool], [C], bool);
+assinatura_nativa(Nome, [C, M]) when Nome == assert_true; Nome == afirmar_verdade ->
+    checar_args(Nome, [bool, string], [C, M], bool);
+assinatura_nativa(Nome, []) when Nome == test_summary; Nome == resumo_testes ->
+    {nativa, int};
 assinatura_nativa(Nome, [P, Us]) when Nome == pulse_sim; Nome == simular_pulso -> checar_args(Nome, [int, number], [P, Us], int);
 assinatura_nativa(Nome, [P, N]) when Nome == pulse_in; Nome == medir_pulso -> checar_args(Nome, [int, num_or_bool], [P, N], int);
 assinatura_nativa(Nome, [P, N, To]) when Nome == pulse_in; Nome == medir_pulso -> checar_args(Nome, [int, num_or_bool, number], [P, N, To], int);

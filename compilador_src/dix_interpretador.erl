@@ -7,8 +7,20 @@ executar(AST) ->
     io:format("    RODANDO SCRIPT DIX                ~n"),
     io:format("======================================~n"),
     limpar_gvars_interp(),
+    iniciar_wdt_auto_interp(),
     FEnvInicial = preregistrar_funcoes_topo(AST, #{}),
     executar_stmts(AST, #{}, FEnvInicial).
+
+iniciar_wdt_auto_interp() ->
+    case application:get_env(kernel, dix_wdt_auto) of
+        {ok, false} ->
+            put(dix_wdt_enabled, false),
+            put(dix_wdt_timeout, 0);
+        _ ->
+            put(dix_wdt_enabled, true),
+            put(dix_wdt_timeout, 15000),
+            put(dix_wdt_last, erlang:system_time(millisecond))
+    end.
 
 limpar_gvars_interp() ->
     lists:foreach(fun
@@ -211,7 +223,15 @@ chamar(hex, [Val], _FEnv) when is_integer(Val) ->
 chamar(bin, [Val], _FEnv) when is_integer(Val) ->
     list_to_binary("0b" ++ integer_to_list(Val, 2));
 chamar(Nome, [Ms], _FEnv) when Nome == sleep; Nome == esperar ->
+    case get(dix_wdt_enabled) of
+        false -> ok;
+        _     -> put(dix_wdt_last, erlang:system_time(millisecond))
+    end,
     timer:sleep(Ms),
+    case get(dix_wdt_enabled) of
+        false -> ok;
+        _     -> put(dix_wdt_last, erlang:system_time(millisecond))
+    end,
     ok;
 chamar(Nome, [], _FEnv) when Nome == time_ms; Nome == tempo_ms ->
     erlang:system_time(millisecond);
@@ -258,21 +278,43 @@ chamar(Nome, [Unidade], _FEnv) when Nome == hw_uptime; Nome == tempo_ativo ->
         _     -> DiffMs
     end;
 chamar(Nome, [TimeoutMs], _FEnv) when Nome == wdt_init; Nome == iniciar_watchdog ->
-    Tm = if is_integer(TimeoutMs), TimeoutMs > 0 -> TimeoutMs; true -> 5000 end,
-    Agora = erlang:system_time(millisecond),
-    put(dix_wdt_timeout, Tm),
-    put(dix_wdt_last, Agora),
-    io:format("   [~s WDT ] Watchdog Supervisor ativado (Timeout: ~p ms)~n", [tag_mcu_atual(), Tm]),
-    Tm;
+    case is_integer(TimeoutMs) andalso TimeoutMs =< 0 of
+        true ->
+            put(dix_wdt_enabled, false),
+            put(dix_wdt_timeout, 0),
+            io:format("   [~s WDT ] Watchdog desativado pelo programador.~n", [tag_mcu_atual()]),
+            0;
+        false ->
+            Tm = if is_integer(TimeoutMs), TimeoutMs > 0 -> TimeoutMs; true -> 15000 end,
+            Agora = erlang:system_time(millisecond),
+            put(dix_wdt_enabled, true),
+            put(dix_wdt_timeout, Tm),
+            put(dix_wdt_last, Agora),
+            io:format("   [~s WDT ] Watchdog Supervisor ativado (Timeout: ~p ms)~n", [tag_mcu_atual(), Tm]),
+            Tm
+    end;
+chamar(Nome, [], _FEnv) when Nome == wdt_disable; Nome == desligar_watchdog ->
+    put(dix_wdt_enabled, false),
+    put(dix_wdt_timeout, 0),
+    io:format("   [~s WDT ] Watchdog desativado pelo programador.~n", [tag_mcu_atual()]),
+    0;
 chamar(Nome, [], _FEnv) when Nome == wdt_feed; Nome == alimentar_watchdog ->
-    Agora = erlang:system_time(millisecond),
-    put(dix_wdt_last, Agora),
-    1;
+    case get(dix_wdt_enabled) of
+        false -> 0;
+        _ ->
+            Agora = erlang:system_time(millisecond),
+            put(dix_wdt_last, Agora),
+            1
+    end;
 chamar(Nome, [], _FEnv) when Nome == wdt_ok; Nome == status_watchdog ->
-    Agora = erlang:system_time(millisecond),
-    Timeout = case get(dix_wdt_timeout) of undefined -> 5000; T -> T end,
-    Last = case get(dix_wdt_last) of undefined -> Agora; L -> L end,
-    if (Agora - Last) =< Timeout -> 1; true -> 0 end;
+    case get(dix_wdt_enabled) of
+        false -> 0;
+        _ ->
+            Agora = erlang:system_time(millisecond),
+            Timeout = case get(dix_wdt_timeout) of undefined -> 15000; T -> T end,
+            Last = case get(dix_wdt_last) of undefined -> Agora; L -> L end,
+            if (Agora - Last) =< Timeout -> 1; true -> 0 end
+    end;
 chamar(Nome, [Chave, Valor], _FEnv) when Nome == flash_write; Nome == kv_set; Nome == escrever_flash ->
     ChaveBin = list_to_binary(formatar_valor(Chave)),
     Mapa0 = carregar_mapa_flash_nvs(),
@@ -314,6 +356,42 @@ chamar(Nome, [Dest, Msg], _FEnv) when Nome == send; Nome == enviar ->
         false -> ok
     end,
     Msg;
+chamar(Nome, [Dest, Tag, Msg], FEnv) when Nome == send_tag; Nome == enviar_tag ->
+    TagBin = list_to_binary(formatar_valor(Tag)),
+    chamar(send, [Dest, {dix_tag, TagBin, Msg}], FEnv);
+chamar(Nome, [Tag], FEnv) when Nome == recv_tag; Nome == receber_tag ->
+    chamar(recv_tag, [Tag, 5000], FEnv);
+chamar(Nome, [Tag, TimeoutMs], _FEnv) when Nome == recv_tag; Nome == receber_tag ->
+    TagBin = list_to_binary(formatar_valor(Tag)),
+    To = if is_integer(TimeoutMs), TimeoutMs >= 0 -> TimeoutMs; true -> 5000 end,
+    receive
+        {dix_tag, TagBin, Payload} -> Payload
+    after To ->
+        <<"timeout">>
+    end;
+chamar(Nome, [Ms], _FEnv) when Nome == deep_sleep; Nome == sono_profundo ->
+    T = if is_integer(Ms), Ms >= 0 -> Ms; true -> 1000 end,
+    io:format("   [~s SLEEP] Deep Sleep simulado por ~p ms~n", [tag_mcu_atual(), T]),
+    T;
+chamar(Nome, [], _FEnv) when Nome == wake_reason; Nome == motivo_acordar ->
+    <<"desktop">>;
+chamar(Nome, [A, B], FEnv) when Nome == assert_eq; Nome == afirmar_igual ->
+    chamar(assert_eq, [A, B, <<"assert_eq">>], FEnv);
+chamar(Nome, [A, B, Msg], _FEnv) when Nome == assert_eq; Nome == afirmar_igual ->
+    Ok = (A == B),
+    atualizar_contagem_teste_interp(Ok, formatar_valor(Msg), A, B),
+    Ok;
+chamar(Nome, [Cond], FEnv) when Nome == assert_true; Nome == afirmar_verdade ->
+    chamar(assert_true, [Cond, <<"assert_true">>], FEnv);
+chamar(Nome, [Cond, Msg], _FEnv) when Nome == assert_true; Nome == afirmar_verdade ->
+    Ok = (Cond == true),
+    atualizar_contagem_teste_interp(Ok, formatar_valor(Msg), Cond, true),
+    Ok;
+chamar(Nome, [], _FEnv) when Nome == test_summary; Nome == resumo_testes ->
+    Pass = case get(dix_test_pass) of undefined -> 0; N -> N end,
+    Fail = case get(dix_test_fail) of undefined -> 0; M -> M end,
+    io:format("[TESTES DIX] Total: ~p | PASS: ~p | FAIL: ~p~n", [Pass + Fail, Pass, Fail]),
+    Fail;
 chamar(Nome, [Ms, Dest, Msg], FEnv) when Nome == send_after; Nome == enviar_apos ->
     MsInt = round(Ms),
     erlang:spawn(fun() ->
@@ -699,8 +777,62 @@ chamar(Nome, [Pino], FEnv) when Nome == pin_toggle; Nome == alternar_pino ->
 
 chamar(Nome, [Pino], FEnv) when Nome == pin_debounce; Nome == debounce_pino ->
     chamar(pin_debounce, [Pino, 20], FEnv);
-chamar(Nome, [Pino, _TempoMs], FEnv) when Nome == pin_debounce; Nome == debounce_pino ->
-    chamar(pin_read, [Pino], FEnv);
+chamar(Nome, [Pino, TempoMs], FEnv) when Nome == pin_debounce; Nome == debounce_pino ->
+    Deb = if is_integer(TempoMs), TempoMs > 0 -> TempoMs; true -> 20 end,
+    Raw = chamar(pin_read, [Pino], FEnv),
+    Agora = erlang:system_time(millisecond),
+    case get({dix_pdeb, Pino}) of
+        undefined ->
+            put({dix_pdeb, Pino}, {Raw, Raw, Agora}),
+            Raw;
+        {Estavel, RawLast, Since} ->
+            if
+                Raw =/= RawLast ->
+                    put({dix_pdeb, Pino}, {Estavel, Raw, Agora}),
+                    Estavel;
+                Raw =/= Estavel, (Agora - Since) >= Deb ->
+                    put({dix_pdeb, Pino}, {Raw, Raw, Agora}),
+                    Raw;
+                true ->
+                    Estavel
+            end
+    end;
+
+%% Botao Nativo (anti-bounce, anti-ruido, borda, segurado e duplo clique)
+chamar(Nome, [Pino], FEnv) when Nome == btn_init; Nome == iniciar_botao ->
+    chamar(btn_init, [Pino, <<"pull_up">>, 40], FEnv);
+chamar(Nome, [Pino, Modo], FEnv) when Nome == btn_init; Nome == iniciar_botao ->
+    chamar(btn_init, [Pino, Modo, 40], FEnv);
+chamar(Nome, [Pino, Modo, DebMs], FEnv) when Nome == btn_init; Nome == iniciar_botao ->
+    ModoLow = string:lowercase(formatar_valor(Modo)),
+    {PullStr, ActiveLow} = case ModoLow of
+        "pull_down" -> {<<"pull_down">>, false};
+        "pulldown"  -> {<<"pull_down">>, false};
+        "ativo_alto" -> {<<"pull_down">>, false};
+        _           -> {<<"pull_up">>, true}
+    end,
+    _ = chamar(pin_mode, [Pino, <<"entrada">>, PullStr], FEnv),
+    Deb = if is_integer(DebMs), DebMs >= 0 -> DebMs; true -> 40 end,
+    RawInt = chamar(pin_read, [Pino], FEnv),
+    RawBool = if ActiveLow -> RawInt == 0; true -> RawInt =/= 0 end,
+    Agora = erlang:system_time(millisecond),
+    put({dix_btn, Pino}, {ActiveLow, Deb, 800, 350, RawBool, RawBool, Agora, 0, false, 0}),
+    1;
+chamar(Nome, [Pino], FEnv) when Nome == btn_event; Nome == evento_botao ->
+    {Ev, _Est, _Held} = btn_step_interp(Pino, FEnv),
+    Ev;
+chamar(Nome, [Pino], FEnv) when Nome == btn_read; Nome == ler_botao ->
+    {_Ev, Est, _Held} = btn_step_interp(Pino, FEnv),
+    Est;
+chamar(Nome, [Pino], FEnv) when Nome == btn_pressed; Nome == botao_pressionado ->
+    {Ev, _Est, _Held} = btn_step_interp(Pino, FEnv),
+    Ev == <<"pressionado">> orelse Ev == <<"duplo_clique">>;
+chamar(Nome, [Pino], FEnv) when Nome == btn_released; Nome == botao_solto ->
+    {Ev, _Est, _Held} = btn_step_interp(Pino, FEnv),
+    Ev == <<"solto">>;
+chamar(Nome, [Pino], FEnv) when Nome == btn_held_ms; Nome == tempo_botao ->
+    {_Ev, _Est, Held} = btn_step_interp(Pino, FEnv),
+    Held;
 
 chamar(Nome, [Pino], FEnv) when Nome == pin_edge; Nome == borda_pino ->
     chamar(pin_edge, [Pino, <<"subida">>], FEnv);
@@ -1670,12 +1802,19 @@ avaliar({list_cons, HeadExpr, TailExpr}, Env, FEnv) ->
 avaliar({list_index, TargetExpr, IndexExpr}, Env, FEnv) ->
     Lista = avaliar(TargetExpr, Env, FEnv),
     Idx = avaliar(IndexExpr, Env, FEnv),
-    Tam = length(Lista),
-    Pos1Based = if
-        Idx < 0 -> Tam + Idx + 1;
-        true    -> Idx + 1
-    end,
-    lists:nth(Pos1Based, Lista);
+    case is_binary(Lista) of
+        true ->
+            TamB = byte_size(Lista),
+            Pos0 = if Idx < 0 -> TamB + Idx; true -> Idx end,
+            binary:at(Lista, Pos0);
+        false ->
+            Tam = length(Lista),
+            Pos1Based = if
+                Idx < 0 -> Tam + Idx + 1;
+                true    -> Idx + 1
+            end,
+            lists:nth(Pos1Based, Lista)
+    end;
 
 %% Fatiamento de Lista (Slice com ':')
 avaliar({list_slice, TargetExpr, StartSpec, EndSpec}, Env, FEnv) ->
@@ -1817,6 +1956,21 @@ avaliar({op, 'and', Esq, Dir}, Env, FEnv) -> avaliar(Esq, Env, FEnv) andalso ava
 avaliar({op, 'or', Esq, Dir}, Env, FEnv) -> avaliar(Esq, Env, FEnv) orelse avaliar(Dir, Env, FEnv);
 
 %% Concorrência leve da VM BEAM: spawn(funcao, args...) / paralelo(funcao, args...) / &funcao(args...)
+avaliar({call, spv, [FuncAst | RestoArgs]}, Env, FEnv) ->
+    {NomeFunc, ArgsExpr, MaxRestarts} = case {FuncAst, RestoArgs} of
+        {{call, NF, CallArgs}, []} -> {NF, CallArgs, 0};
+        {{call, NF, CallArgs}, [MaxExpr | _]} -> {NF, CallArgs, avaliar(MaxExpr, Env, FEnv)};
+        {{var, NF}, []} -> {NF, [], 0};
+        {{var, NF}, [MaxExpr | _]} -> {NF, [], avaliar(MaxExpr, Env, FEnv)}
+    end,
+    ArgsValores = [avaliar(A, Env, FEnv) || A <- ArgsExpr],
+    GVars = [KV || {{dix_gvar, _}, _} = KV <- get()],
+    PinosSim = [KV || {{pico_pin_val, _}, _} = KV <- get()],
+    Lim = if is_integer(MaxRestarts), MaxRestarts >= 0 -> MaxRestarts; true -> 0 end,
+    Infinito = (Lim == 0),
+    erlang:spawn(fun() ->
+        dix_sup_loop_interp(NomeFunc, ArgsValores, FEnv, GVars ++ PinosSim, Lim, Infinito)
+    end);
 avaliar({call, NomeSpawn, [FuncAst | RestoArgs]}, Env, FEnv)
   when NomeSpawn == spawn; NomeSpawn == paralelo ->
     {NomeFunc, ArgsExpr} = case FuncAst of
@@ -2006,13 +2160,15 @@ resolver_caminho_modulo(CaminhoMod) ->
     Candidatos = [
         CaminhoStr,
         filename:join("src", CaminhoStr),
+        filename:join("SECURITY", CaminhoStr),
         filename:join("BIBLIOTECAS", CaminhoStr),
         CaminhoStr ++ ".dix",
         filename:join("src", CaminhoStr ++ ".dix"),
+        filename:join("SECURITY", CaminhoStr ++ ".dix"),
         filename:join("BIBLIOTECAS", CaminhoStr ++ ".dix"),
         filename:join(["BIBLIOTECAS", NomeUpper, NomeBase ++ ".dix"]),
         filename:join(["BIBLIOTECAS", NomeBase, NomeBase ++ ".dix"])
-    ],
+    ] ++ filelib:wildcard(filename:join(["BIBLIOTECAS", "*", NomeBase ++ ".dix"])),
     buscar_primeiro_arquivo(Candidatos, CaminhoStr).
 
 buscar_primeiro_arquivo([], Padrao) -> Padrao;
@@ -3002,3 +3158,82 @@ dix_raiz_interp(X, N) when is_number(X), is_number(N) ->
     math:pow(X, 1.0 / N);
 dix_raiz_interp(_, _) ->
     erlang:error(badarith).
+
+atualizar_contagem_teste_interp(true, Msg, _A, _B) ->
+    N = case get(dix_test_pass) of undefined -> 0; V -> V end,
+    put(dix_test_pass, N + 1),
+    io:format("[PASS] ~s~n", [Msg]);
+atualizar_contagem_teste_interp(false, Msg, A, B) ->
+    N = case get(dix_test_fail) of undefined -> 0; V -> V end,
+    put(dix_test_fail, N + 1),
+    io:format("[FAIL] ~s (obtido=~p esperado=~p)~n", [Msg, A, B]).
+
+dix_sup_loop_interp(NomeFunc, ArgsValores, FEnv, SavedEnv, Restantes, Infinito) ->
+    Pid = erlang:spawn(fun() ->
+        lists:foreach(fun({K, V}) -> put(K, V) end, SavedEnv),
+        chamar(NomeFunc, ArgsValores, FEnv)
+    end),
+    Ref = erlang:monitor(process, Pid),
+    receive
+        {'DOWN', Ref, process, Pid, normal} -> ok;
+        {'DOWN', Ref, process, Pid, _Reason} ->
+            if
+                Infinito ->
+                    receive after 200 -> ok end,
+                    dix_sup_loop_interp(NomeFunc, ArgsValores, FEnv, SavedEnv, 0, true);
+                Restantes > 0 ->
+                    receive after 200 -> ok end,
+                    dix_sup_loop_interp(NomeFunc, ArgsValores, FEnv, SavedEnv, Restantes - 1, false);
+                true ->
+                    ok
+            end
+    end.
+
+btn_step_interp(Pino, FEnv) ->
+    case get({dix_btn, Pino}) of
+        undefined ->
+            _ = chamar(btn_init, [Pino, <<"pull_up">>, 40], FEnv),
+            btn_step_interp(Pino, FEnv);
+        {ActiveLow, Deb, LongMs, DblMs, Stable, RawLast, RawSince, PressMs, LongFired, LastClickMs} ->
+            Agora = erlang:system_time(millisecond),
+            RawInt = chamar(pin_read, [Pino], FEnv),
+            Raw = if ActiveLow -> RawInt == 0; true -> RawInt =/= 0 end,
+            if
+                Raw =/= RawLast ->
+                    {Ev, NFired} = if
+                        Stable == true, LongFired == false, PressMs > 0, (Agora - PressMs) >= LongMs ->
+                            {<<"segurado">>, true};
+                        true ->
+                            {<<"nenhum">>, LongFired}
+                    end,
+                    put({dix_btn, Pino}, {ActiveLow, Deb, LongMs, DblMs, Stable, Raw, Agora, PressMs, NFired, LastClickMs}),
+                    Held = if Stable == true, PressMs > 0 -> Agora - PressMs; true -> 0 end,
+                    {Ev, Stable, Held};
+                Raw =/= Stable, (Agora - RawSince) >= Deb ->
+                    case Raw of
+                        true ->
+                            {Ev, NLc} = if
+                                LastClickMs > 0, (Agora - LastClickMs) =< DblMs ->
+                                    {<<"duplo_clique">>, 0};
+                                true ->
+                                    {<<"pressionado">>, LastClickMs}
+                            end,
+                            put({dix_btn, Pino}, {ActiveLow, Deb, LongMs, DblMs, true, true, RawSince, Agora, false, NLc}),
+                            {Ev, true, 0};
+                        false ->
+                            NLc = if LongFired == false -> Agora; true -> 0 end,
+                            put({dix_btn, Pino}, {ActiveLow, Deb, LongMs, DblMs, false, false, RawSince, 0, false, NLc}),
+                            {<<"solto">>, false, 0}
+                    end;
+                true ->
+                    {Ev, NFired} = if
+                        Stable == true, LongFired == false, PressMs > 0, (Agora - PressMs) >= LongMs ->
+                            {<<"segurado">>, true};
+                        true ->
+                            {<<"nenhum">>, LongFired}
+                    end,
+                    put({dix_btn, Pino}, {ActiveLow, Deb, LongMs, DblMs, Stable, RawLast, RawSince, PressMs, NFired, LastClickMs}),
+                    Held = if Stable == true, PressMs > 0 -> Agora - PressMs; true -> 0 end,
+                    {Ev, Stable, Held}
+            end
+    end.
