@@ -1273,7 +1273,7 @@ dix_recv_tag(Tag, Timeout) ->
 dix_spv(Fun, Args, MaxRestarts) ->
     Lim = if is_integer(MaxRestarts), MaxRestarts >= 0 -> MaxRestarts; true -> 0 end,
     Infinito = (Lim == 0),
-    erlang:spawn(fun() -> dix_sup_loop(Fun, Args, Lim, Infinito) end).
+    dix_spawn(dix_id(dix_sup_loop), [Fun, Args, Lim, Infinito]).
 
 dix_sup_loop(Fun, Args, Restantes, Infinito) ->
     Pid = dix_spawn(Fun, Args),
@@ -1994,10 +1994,11 @@ dix_wdt_init(TimeoutMs) ->
     put(dix_wdt_last, dix_now_ms()),
     case dix_is_atomvm() of
         true ->
-            case catch pico:wdt_enable(Tm) of
+            TmPico = if Tm > 8000 -> 8000; true -> Tm end,
+            case catch pico:wdt_enable(TmPico) of
                 ok ->
                     put(dix_wdt_hw_on, pico),
-                    io:format(\"[WDT] Hardware Watchdog RP2040 ATIVO (~p ms)~n\", [Tm]);
+                    io:format(\"[WDT] Hardware Watchdog RP2040 ATIVO (~p ms)~n\", [TmPico]);
                 _  ->
                     case catch esp:wdt_enable(Tm) of
                         ok ->
@@ -3640,19 +3641,13 @@ dix_get_http_worker_mcu() ->
     end.
 
 dix_http_worker_loop_mcu() ->
-    dix_http_worker_loop_mcu(50).
-
-dix_http_worker_loop_mcu(0) ->
-    io:format(\"[WRK] R.recycle_wait~n\"),
-    receive after 250 -> ok end,
-    io:format(\"[WRK] R.recycle_exit~n\"),
-    ok;
-dix_http_worker_loop_mcu(Rest) ->
     receive
         {http_req, Pai, Ref, IpTuple, Port, ReqBin} ->
             R = dix_http_worker_single_mcu(IpTuple, Port, ReqBin),
             Pai ! {Ref, R},
-            dix_http_worker_loop_mcu(Rest - 1)
+            receive after 100 -> ok end,
+            catch erlang:garbage_collect(),
+            dix_http_worker_loop_mcu()
     end.
 
 dix_drain_ref_now_mcu(Ref) ->
@@ -3678,28 +3673,49 @@ dix_wait_worker_idle_mcu() ->
             case dix_drain_ref_now_mcu(OldRef) of
                 true ->
                     put(pico_http_worker_busy, idle),
+                    put(pico_http_busy_count, 0),
                     ok;
                 false ->
-                    WorkerVivo = case get(pico_http_worker) of
-                        WPid when is_pid(WPid) -> (catch is_process_alive(WPid)) == true;
+                    WPid = get(pico_http_worker),
+                    WorkerVivo = case WPid of
+                        P when is_pid(P) -> (catch is_process_alive(P)) == true;
                         _ -> false
                     end,
                     case WorkerVivo of
                         false ->
                             put(pico_http_worker_busy, idle),
+                            put(pico_http_busy_count, 0),
                             ok;
                         true ->
                             %% Worker ainda finalizando requisicao anterior: espera ate 2s com WDT
                             case dix_recv_ref_wdt_mcu(OldRef, 2000) of
                                 {ok_msg, _} ->
                                     put(pico_http_worker_busy, idle),
+                                    put(pico_http_busy_count, 0),
                                     ok;
                                 timeout ->
-                                    busy
+                                    BC = case get(pico_http_busy_count) of
+                                        N when is_integer(N) -> N + 1;
+                                        _ -> 1
+                                    end,
+                                    if
+                                        BC >= 3 ->
+                                            io:format(\"[HTTP] 2b.worker_reset (travado ~px)~n\", [BC]),
+                                            catch exit(WPid, kill),
+                                            erase(pico_http_worker),
+                                            put(pico_http_worker_busy, idle),
+                                            put(pico_http_busy_count, 0),
+                                            receive after 200 -> ok end,
+                                            ok;
+                                        true ->
+                                            put(pico_http_busy_count, BC),
+                                            busy
+                                    end
                             end
                     end
             end;
         _ ->
+            put(pico_http_busy_count, 0),
             ok
     end.
 
@@ -3750,7 +3766,7 @@ dix_http_open_and_send_mcu(Host, Port, ReqBin, _CacheKey) ->
                                     timeout
                             end,
                             catch erlang:garbage_collect(),
-                            io:format(\"[HTTP] 6.gc_ok~n\"),
+                            io:format(\"[HTTP] 6.gc_ok bin=~p~n\", [catch erlang:memory(binary)]),
                             case Res of
                                 {ok, RawResp} ->
                                     put(pico_http_fails, 0),
@@ -5644,7 +5660,7 @@ dix_recv_tag(Tag, Timeout) ->
 dix_spv(Fun, Args, MaxRestarts) ->
     Lim = if is_integer(MaxRestarts), MaxRestarts >= 0 -> MaxRestarts; true -> 0 end,
     Infinito = (Lim == 0),
-    erlang:spawn(fun() -> dix_sup_loop(Fun, Args, Lim, Infinito) end).
+    dix_spawn(dix_id(dix_sup_loop), [Fun, Args, Lim, Infinito]).
 
 dix_sup_loop(Fun, Args, Restantes, Infinito) ->
     Pid = dix_spawn(Fun, Args),
